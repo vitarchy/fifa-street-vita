@@ -40,7 +40,7 @@ ROMA
 CONTINUAR
 AVANZADO
 disposición de ataque
-REGATE
+BLOQUEAR REGATE
 BLOQUEAR
 PRO
 NORMAL
@@ -167,7 +167,7 @@ NOTA: PARA SELECCIONAR CALCETINES TIENES QUE LLEVAR ZAPATILLAS
 crear jugador
 cambiar cuerpo
 cambiar cabeza
-personalizar equipación
+equipación
 cambiar jugador
 ¿descartar cambios?
 jugador creado
@@ -301,7 +301,7 @@ JUGADOR ~1 DE ~2
 COPA ~1
 COMPLETA EL TORNEO DE ~1 PARA GANAR ESTE PREMIO
 HAS COMPLETADO EL TORNEO DE ~1 Y GANADO ESTE PREMIO
-NINGUNO
+NO
 EL AUTOGUARDADO GUARDA SOLO TU AVANCE EN EL JUEGO Y LOS AJUSTES QUE CAMBIES. SOBRESCRIBE LOS DATOS SIN PEDIR CONFIRMACIÓN.
 SELECCIONA ESTA OPCIÓN PARA CREAR UN JUGADOR.
 SEGUIR PERSONALIZANDO
@@ -853,7 +853,7 @@ juego aéreo
 MANTÉN
 ORIENTAR
 PULSA
-TIRA Y MANTÉN
+MANTÉN PULSADO
 EMPUJA
 APRENDE REGATES CON EL BOTÓN DE TRUCO ALEATORIO.
 truco aleatorio
@@ -873,7 +873,7 @@ autoguardado
 confirmar cambio
 disposición del mando
 crear jugador
-crear equipo de estrellas
+crear equipo
 crear equipo
 cambiar cuerpo
 crear equipación
@@ -908,7 +908,7 @@ HABILIDADES
 ¿reiniciar partido?
 premios
 novedades
-mapa del mundo
+mapamundi
 mis reglas
 domina la calle
 guardar
@@ -916,11 +916,11 @@ guardar perfil
 seleccionar idioma
 seleccionar jugador
 seleccionar perfil
-seleccionar equipo
+elegir equipo
 seleccionar cancha
 4 inicial
 4 inicial
-equipo de estrellas
+equipo estrella
 cambiar jugador
 cambiar estrellas
 mi plantilla

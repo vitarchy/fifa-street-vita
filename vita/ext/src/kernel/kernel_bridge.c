@@ -3254,10 +3254,9 @@ static uint32_t bridge_handle_token(HANDLE h)
     for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
         if (s_handle_table[i] == h) return BRIDGE_HANDLE_TAG | (uint32_t)i;
     for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
-        if (s_handle_table[i] == NULL) {
-            s_handle_table[i] = h;
+        // fifastreet: in one step. Two threads opening a file at once could take the same slot, and one read the other's
+        if (s_handle_table[i] == NULL && __sync_bool_compare_and_swap(&s_handle_table[i], NULL, h))
             return BRIDGE_HANDLE_TAG | (uint32_t)i;
-        }
     fprintf(stderr, "  [BRIDGE] handle table full\n");
     return 0;
 }

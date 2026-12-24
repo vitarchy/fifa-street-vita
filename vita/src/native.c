@@ -33,6 +33,7 @@ extern void sub_002538A0(void);
 extern void sub_00258070(void);
 extern void sub_00253A50(void);
 extern void sub_00255180(void);
+extern void sub_00257D40(void);
 extern void sub_00257970(void);
 extern void sub_0025CF40(void);
 extern void sub_0025DF60(void);
@@ -899,6 +900,8 @@ struct piece {
 	uint16_t has;						// the commands of its own among those that may be left out (kind_of)
 	struct piece *next;					// the one that came after it the last time, and what that one reads
 	const uint8_t *reads[4];
+	uint32_t when;						// the last time it was sent (turn)
+	uint8_t beside;						// one of a model with bones
 };
 
 int g_fifs_cull = -1, g_fifs_box_wanted;
@@ -908,7 +911,8 @@ static struct piece pieces[PIECES], *learning;
 static struct piece *current; // the one being sent
 static float box_low[3], box_high[3];
 // Models with bones: their pieces are not where their vertices say, and use the bones an earlier piece has sent
-static uint32_t boned[256], model_now;
+static struct { uint32_t model, when; } boned[256];
+static uint32_t model_now, turn = 1;	// turn: how many pieces so far, the clock of both tables
 static int model_boned;
 static int model_piece; // which of the model's
 
@@ -938,12 +942,22 @@ static void learn_bones(const uint8_t *weights, uint32_t palette, int sets) {
 	}
 }
 
-// Where a model is in that table, or the free place for it
-static uint32_t *boned_slot(uint32_t model) {
-	uint32_t i = (model >> 4 ^ model >> 12) % 256;
-	for (int n = 0; n < 255 && boned[i] && boned[i] != model; n++)
-		i = (i + 1) % 256;
-	return &boned[i];
+// Whether a model is in that table. add: it goes there, in the place of the one not seen for longest
+static int boned_model(uint32_t model, int add) {
+	uint32_t i = (model >> 4 ^ model >> 12) % 256, old = i;
+	for (int n = 0; n < 8; n++, i = (i + 1) % 256) {
+		if (boned[i].model == model) {
+			boned[i].when = turn;
+			return 1;
+		}
+		if (turn - boned[i].when > turn - boned[old].when)
+			old = i;
+	}
+	if (add) {
+		boned[old].model = model;
+		boned[old].when = turn;
+	}
+	return add;
 }
 
 static uint32_t positions_sum(const struct piece *p) {
@@ -1005,10 +1019,20 @@ static float sides[16] __attribute__((aligned(16))), sides_length[4] __attribute
 static int sides_of; // 0: not yet, 1: there, 2: no matrix with a perspective
 
 static void find_sides(void) {
-	// It is one of the two the model has just made
-	const float *m = (const float *)HOST(0x2F3640);
-	if (m[3] == 0 && m[7] == 0 && m[11] == 0)
-		m = (const float *)HOST(0x2F3680);
+	// The model has just made two: with the camera (0x2F3640) and with the projection too (0x2F3680). A shadow is its model
+	// flattened from a light, a perspective of its own that shows in both: it is always the second. FIFS_SHADOWCULL=1 takes
+	// the first one that has a perspective, as before, and most of the shadows are lost
+	static int first = -1;
+	if (__builtin_expect(first < 0, 0)) {
+		const char *e = getenv("FIFS_SHADOWCULL");
+		first = e && e[0] == '1';
+	}
+	const float *m = (const float *)HOST(0x2F3680);
+	if (__builtin_expect(first, 0)) {
+		const float *camera = (const float *)HOST(0x2F3640);
+		if (camera[3] != 0 || camera[7] != 0 || camera[11] != 0)
+			m = camera;
+	}
 	sides_of = m[3] == 0 && m[7] == 0 && m[11] == 0 ? 2 : 1;
 	for (int k = 0; k < 4; k++)
 		for (int side = 0; side < 4; side++)
@@ -1113,6 +1137,16 @@ static int piece_out_now(uint32_t list, uint32_t arguments, struct piece **learn
 	struct piece *p = &pieces[place % PIECES];
 	for (uint32_t i = 1; i < 8 && p->arguments && p->arguments != arguments; i++)
 		p = &pieces[(place + i) % PIECES];
+	// All taken by others: those of the matches before never left, and the new ones fought over the last place. Out goes the one
+	// not sent for longest, if that is over a second
+	if (p->arguments && p->arguments != arguments) {
+		struct piece *old = p;
+		for (uint32_t i = 0; i < 7; i++)
+			if (turn - pieces[(place + i) % PIECES].when > turn - old->when)
+				old = &pieces[(place + i) % PIECES];
+		if (turn - old->when > 20000)
+			p = old;
+	}
 	*found = p;
 	const uint8_t *a = HOST(arguments);
 	const uint32_t frame = U32(HOST(LIST), 0x80);
@@ -1130,6 +1164,12 @@ static int piece_out_now(uint32_t list, uint32_t arguments, struct piece **learn
 		p->frame = frame;
 		memcpy(p->words, a, sizeof(p->words));
 	}
+	p->when = ++turn;
+	// Its model has left the table of those with bones (nine at once in one run of it): back it goes, or the pieces
+	// beside this one would be judged by their vertices
+	if (__builtin_expect(p->skinned && !model_boned && model_now, 0))
+		model_boned = boned_model(model_now, 1);
+	p->beside |= model_boned;
 	// The vertices are looked at every eighth time: a net moves
 	if (p->state == 1 && !(++p->seen & 7) && positions_sum(p) != p->sum)
 		p->state = ++p->changes < 8 ? 0 : 2, p->used = 0;
@@ -1151,7 +1191,7 @@ static int piece_out_now(uint32_t list, uint32_t arguments, struct piece **learn
 	if (p->state == 2)
 		return g_fifs_cull == 2;
 	// Without bones of its own in a model that has them: it may use those of the piece before
-	if (model_boned && !p->skinned)
+	if (p->beside && !p->skinned)
 		return g_fifs_cull == 2;
 	int out;
 	if (__builtin_expect(g_fifs_cull >= 3, 0)) {
@@ -1256,7 +1296,7 @@ void sub_001927B0(void) {
 	model_piece = 0;
 	sides_of = 0;
 	owed_count = 0;
-	model_boned = model_now && *boned_slot(model_now) == model_now;
+	model_boned = model_now && boned_model(model_now, 0);
 	sub_001927B0_game();
 	model_now = before;
 	sides_of = 0;
@@ -1295,7 +1335,7 @@ void sub_0018E6A0(void) {
 		uint32_t target = MEM32(0x2D63C0 + (word >> 16) * 4);
 		const uint8_t *arguments = HOST(U32(g, 4));
 		if (__builtin_expect(learn != NULL, 0) && (target == 0x001A02F0 || target == 0x001A0340 || target == 0x0019FFB0)) {
-			*boned_slot(model_now) = model_now;
+			boned_model(model_now, 1);
 			model_boned = 1;
 			learn->skinned = 1;
 		}
@@ -2366,15 +2406,25 @@ void sub_00172BF0(void) {
 		sound_done();
 }
 
-// ecx = voice: is it still playing? Busy: what it answered the last time
+// ecx = voice: is it still playing? Busy: what it answered the last time, up to three times. A yes is good for a tenth of a
+// second: the game asks more than once a frame, and with the mixer at work it was soon waiting again. FIFS_VOICE_WAIT=1: not so
 void sub_000BEE80(void) {
 	static struct {
 		uint32_t voice, answer, times;
-	} last[32];
-	const uint32_t voice = g_ecx, i = voice >> 4 & 31;
-	const int known = last[i].voice == voice && last[i].times < 3;
+		int64_t when;
+	} last[128];
+	static int strict = -1;
+	if (strict < 0) {
+		const char *e = getenv("FIFS_VOICE_WAIT");
+		strict = e && e[0] == '1';
+	}
+	const uint32_t voice = g_ecx, i = strict ? voice >> 4 & 31 : voice * 0x9E3779B1u >> 25;
 	int held = 0;
-	if (known && !MEM32(voice + 0x20)) {
+	const int fresh = !strict && (last[i].answer & 0xFF) && (int64_t)xbox_ReadTimeStampCounter() - last[i].when < 73333333;
+	// A no is only good while nothing has been started since (+0x1C, its state: 0 finished): remembered from the sound before, it
+	// would say that the new one is over
+	const int known = (last[i].answer & 0xFF) || !MEM32(voice + 0x1C);
+	if (last[i].voice == voice && !MEM32(voice + 0x20) && known && (fresh || last[i].times < 3)) {
 		held = sound_free();
 		if (!held) {
 			last[i].times++;
@@ -2388,6 +2438,7 @@ void sub_000BEE80(void) {
 	last[i].voice = voice;
 	last[i].answer = g_eax;
 	last[i].times = 0;
+	last[i].when = xbox_ReadTimeStampCounter();
 	if (held) {
 		sound_done();
 		g_eax = last[i].answer;
@@ -2401,26 +2452,45 @@ static inline int gpu_pending(uint32_t device, uint32_t fence) {
 	return fence && now - fence < now - MEM32(MEM32(device + 0x30));
 }
 
-// A vertex buffer about to be filled that is still to be drawn: it changes places with a spare one of its size
+// A vertex buffer about to be filled that is still to be drawn: it changes places with a spare one of its size. The spare ones
+// are shared by all of that size: each match has its buffers in other places, and kept by address they were all given out in the first
 static void fresh_buffer(uint32_t buffer, uint32_t size) {
 	static struct {
-		uint32_t buffer, size, count, extra[6];
+		uint32_t size, count, next, used, extra[32];
 	} spare[48];
+	static uint32_t kept;	// bytes
 	const uint32_t device = MEM32(0x2612D8);
 	uint32_t found = 0;
 	if (!device || !buffer || !size || size > 0x40000 || IN_USE(buffer) || !gpu_pending(device, MEM32(buffer + 8)))
 		return;
-	int i = 0;
-	while (i < 48 && spare[i].buffer && (spare[i].buffer != buffer || spare[i].size != size))
-		i++;
-	if (i == 48)
-		return;
-	spare[i].buffer = buffer;
+	const uint32_t now = sceKernelGetProcessTimeWide() >> 20;	// seconds, more or less
+	int i = 0, old = 0;
+	for (; i < 48 && spare[i].size && spare[i].size != size; i++)
+		if (spare[i].used < spare[old].used)
+			old = i;
+	if (i == 48 || (!spare[i].size && kept >= 0x300000)) {	// the size not asked for in the longest time leaves
+		if (now - spare[old].used < 30)
+			return;
+		const uint32_t sp = g_esp;
+		for (uint32_t k = 0; k < spare[old].count; k++) {
+			PUSH(spare[old].extra[k]);
+			CALL(0x0019F104u, sub_00257D40);
+			g_esp = sp;
+		}
+		kept -= spare[old].size * spare[old].count;
+		i = old;
+		memset(&spare[i], 0, sizeof(spare[i]));
+	}
 	spare[i].size = size;
-	for (uint32_t k = 0; k < spare[i].count && !found; k++)
-		if (!gpu_pending(device, MEM32(spare[i].extra[k] + 8)))
-			found = spare[i].extra[k];
-	if (!found && spare[i].count < 6) {
+	spare[i].used = now;
+	for (uint32_t k = 0; k < spare[i].count && !found; k++) {	// from the one given longest ago
+		const uint32_t at = (spare[i].next + k) % spare[i].count;
+		if (!gpu_pending(device, MEM32(spare[i].extra[at] + 8))) {
+			found = spare[i].extra[at];
+			spare[i].next = at + 1;
+		}
+	}
+	if (!found && spare[i].count < 32 && kept < 0x300000) {
 		const uint32_t sp = g_esp;
 		PUSH(size);
 		CALL(0x0019F172u, sub_00258070);
@@ -2428,6 +2498,13 @@ static void fresh_buffer(uint32_t buffer, uint32_t size) {
 		if (!(found = g_eax))
 			return;
 		spare[i].extra[spare[i].count++] = found;
+		spare[i].next = 0;
+		kept += size;
+		static uint32_t told;
+		if (kept >> 18 != told) {
+			told = kept >> 18;
+			fprintf(stderr, "[GAME] spare vertex buffers: %u KB\n", kept >> 10);
+		}
 	}
 	if (found)
 		for (int k = 4; k <= 8; k += 4) {
@@ -2528,6 +2605,88 @@ void sub_0008CF30(void) {
 	screen_open = menu_screen(message);
 	g_ecx = message;
 	sub_0008CF30_game();
+}
+
+/* ---- Time ---- */
+
+// On the Xbox the main loop waits for the screen, so every frame moves the game by one refresh. Here the game runs ahead of
+// the drawing and a frame takes 13 ms or 19 to prepare, though the screen shows them 16.7 ms apart: with the time it measures,
+// the ball in the air and the players moved in small jerks. Give it one refresh per frame. FIFS_STEADY=0: its own measure
+#define XBOX_CLOCK 733333333LL
+#define REFRESH    (XBOX_CLOCK / 60)     // (and one step of the physics)
+
+typedef struct {
+	int64_t before;   // when the last frame was
+	int64_t late;     // how far the game is behind the real time
+} pace;
+
+static int pace_on(void) {
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("FIFS_STEADY");
+		on = !(e && e[0] == '0');
+	}
+	return on;
+}
+
+// How long this frame lasts for the game. A frame that comes late now and then is not made up for: the picture already waited,
+// and a double step after it is a jump. Only when the game is slow for a while, so that it does not go in slow motion
+static int64_t pace_step(pace *p, int64_t now) {
+	const int64_t took = now - p->before;
+	int64_t step = REFRESH;
+	p->before = now;
+	if (took > REFRESH * 6) {      // back from a load
+		p->late = 0;
+		return took;
+	}
+	p->late += took - REFRESH;
+	p->late -= p->late / 64;       // forgets it in a second
+	if (p->late < 0)
+		p->late = 0;
+	if (p->late > REFRESH * 3) {
+		p->late -= REFRESH;
+		step += REFRESH;
+	}
+	return step;
+}
+
+// ecx = the main loop's timer (menus, sound). It adds what has passed since +0x18 and counts its milliseconds from +0x20
+extern void sub_0022BF50_game(void);
+void sub_0022BF50(void) {
+	static pace p;
+	static int64_t start, start_set, given;     // given: the time the game has been told
+	const uint32_t timer = g_ecx;
+	if (pace_on()) {
+		const int64_t now = xbox_ReadTimeStampCounter();
+		const int64_t base = (int64_t)((uint64_t)MEM32(timer + 0x24) << 32 | MEM32(timer + 0x20));
+		if (!start_set || base != start_set) {     // the game has just set it to zero
+			start = base;
+			given = p.before = (int64_t)((uint64_t)MEM32(timer + 0x1C) << 32 | MEM32(timer + 0x18));
+		}
+		const int64_t step = pace_step(&p, now);
+		const int64_t last = now - step;
+		given += step;
+		start_set = start + now - given;
+		MEM32(timer + 0x18) = (uint32_t)last;
+		MEM32(timer + 0x1C) = (uint32_t)(last >> 32);
+		MEM32(timer + 0x20) = (uint32_t)start_set;
+		MEM32(timer + 0x24) = (uint32_t)(start_set >> 32);
+	}
+	g_ecx = timer;
+	sub_0022BF50_game();
+}
+
+// (float *seconds): the match has a clock of its own, for the physics, the players and the ball
+extern void sub_00111DA0_game(void);
+void sub_00111DA0(void) {
+	static pace p;
+	const uint32_t seconds = MEM32(g_esp + 4);
+	sub_00111DA0_game();
+	if (pace_on()) {
+		const float most = MEMF(0x2797EC);
+		const float s = (float)pace_step(&p, xbox_ReadTimeStampCounter()) / XBOX_CLOCK;
+		MEMF(seconds) = s < most ? s : most;
+	}
 }
 
 /* ---- Language ---- */
@@ -2635,6 +2794,9 @@ void sub_0015CBD3(void) {
 #define MUSIC_GUARD 0x002FC244
 #define MUSIC_READY 0x002FC268	// (byte: the engine has been set up)
 #define GUARD_WAIT  20000	// us
+// The engine's turn in each mix comes with the sound lock taken, and whoever has the guard may be waiting for that lock: the two
+// stood still for the 20 ms. That one does not wait: the next mix brings another
+#define MIXER_ORDER 0x002234A3
 extern void sub_002200FB_game(void);
 uint32_t guard_waits, guard_lost;
 void sub_002200FB(void) {
@@ -2649,6 +2811,7 @@ void sub_002200FB(void) {
 		return;
 	}
 	uint32_t *count = (uint32_t *)XBOX_PTR(MUSIC_GUARD);
+	const int mixer = MEM32(g_esp) == MIXER_ORDER;
 	SceUID self = sceKernelGetThreadId();
 	SceUInt64 start = 0;
 	int mine = 0;
@@ -2656,6 +2819,12 @@ void sub_002200FB(void) {
 		uint32_t is_free = 0;
 		if (__atomic_compare_exchange_n(count, &is_free, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 			break;
+		if (mixer) {
+			guard_lost++;
+			g_eax = 0;
+			g_esp += 4;
+			return;
+		}
 		if (owner == self && ++mine > 1) {	// (an order from inside another one: turned down, as in the game)
 			g_eax = 0;
 			g_esp += 4;

@@ -903,9 +903,11 @@ static void dir_context_drop(HANDLE h)
     LeaveCriticalSection(&s_dir_cs);
 }
 
-// fifastreet: saved games. A file under UDATA that is opened to be written is written as "<name>.new", and takes the place of
+// fifastreet: saved games. A file under UDATA that is opened to be written is written as "<name>.part", and takes the place of
 // the old one only once it is whole and on the card: closing the game, an empty battery or a full card in the middle of a
-// save leave the save before it. Deleting through a handle waits for its close (the Vita does not remove what is open).
+// save leave the save before it. Whole, it is "<name>.new" for the moment of the swap: that name is never a half-written file,
+// so it can be taken for the save when the old one is gone (a first save cut short left a ".new" that was then loaded).
+// Deleting through a handle waits for its close (the Vita does not remove what is open).
 typedef struct { HANDLE h; char path[MAX_PATH]; int fd, fresh, bad, del, dir, same; } SaveFile;
 static SaveFile s_saves[8];
 static pthread_mutex_t s_saves_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -947,8 +949,11 @@ static int save_copy(const char *from, int to)
 // The old file goes and the new one takes its name (rename does not replace a file on the Vita)
 static int save_swap(const char *path)
 {
-    char fresh[MAX_PATH + 8];
+    char fresh[MAX_PATH + 8], part[MAX_PATH + 8];
     snprintf(fresh, sizeof fresh, "%s.new", path);
+    snprintf(part, sizeof part, "%s.part", path);
+    unlink(fresh);
+    if (rename(part, fresh) != 0) return -1;
     unlink(path);
     return rename(fresh, path);
 }
@@ -956,7 +961,7 @@ static int save_swap(const char *path)
 static void save_closed(SaveFile *f)
 {
     char fresh[MAX_PATH + 8];
-    snprintf(fresh, sizeof fresh, "%s.new", f->path);
+    snprintf(fresh, sizeof fresh, "%s.part", f->path);
     if (f->del) {
         const int e = f->dir ? rmdir(f->path) : unlink(f->path);
         if (f->fresh) unlink(fresh);
@@ -988,6 +993,19 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         return STATUS_INVALID_PARAMETER;
 
     const char* xbox_path = get_xbox_path(ObjectAttributes);
+    {   // fifastreet: at every goal the title looks, six times each, for the camera scripts of its developers (script_celebrate_01.txt
+        // and the like), which the disc does not bring. Each time it was a search in the card, in the middle of the match
+        const char *in = xbox_path ? strstr(xbox_path, "\\script_") : NULL;
+        const size_t n = in ? strlen(in) : 0;
+        if (n > 4 && strcmp(in + n - 4, ".txt") == 0) {
+            errno = ENOENT;
+            if (IoStatusBlock) {
+                IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+                IoStatusBlock->Information = 0;
+            }
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
     if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
@@ -1006,6 +1024,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
             fprintf(stderr, "[SAVE] %s: taken from its new copy\n", host_path);
             rename(fresh, host_path);
         }
+        snprintf(fresh, sizeof fresh, "%s.part", host_path);
         if ((flags & O_ACCMODE) == O_RDONLY || ((flags & O_EXCL) && access(host_path, F_OK) == 0)
             || (!(flags & O_CREAT) && access(host_path, F_OK) != 0))
             fd = open(host_path, flags, 0644);
@@ -1135,11 +1154,16 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
-        SaveFile *f = save_find(Handle);
+        SaveFile *f = save_find(Handle), closing;
         dir_context_drop(Handle);
-        if (f && f->fresh && !f->bad && fsync(f->fd) != 0) f->bad = 1;
+        if (f) {        // fifastreet: out of the table first. Once closed, another thread's file can get the same handle, and
+                        // its close would do the swap a second time: the save just written would be the one deleted
+            if (f->fresh && !f->bad && fsync(f->fd) != 0) f->bad = 1;
+            closing = *f;
+            f->h = NULL;
+        }
         CloseHandle(Handle);
-        if (f) save_closed(f);
+        if (f) save_closed(&closing);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_HANDLE;

@@ -14,7 +14,7 @@
 #   3. translates the game's executable to C and prepares that code for the Vita
 #   4. builds vitaGL and the port: <build folder>/fifastreet.vpk
 #
-# Needs: git, cmake, ninja, python3 (with capstone), clang, lld and llvm (21 or newer), and VitaSDK
+# Needs: git, cmake, ninja, python3 (with capstone), clang and lld (23 or newer), and VitaSDK
 # ($VITASDK) with: vdpm vitaShaRK math-neon SceShaccCgExt taihen
 # JOBS sets the number of compilers (default: one per GB of free memory).
 # The generated code is a translation of the game: it stays in the build folder and must not be shared.
@@ -37,6 +37,9 @@ for tool in git cmake ninja make python3 clang ld.lld; do
 	command -v $tool > /dev/null || fail "$tool is missing"
 done
 python3 -c 'import capstone' 2> /dev/null || fail "python3 needs the capstone module (pip install capstone)"
+# The profile of the translated code was written by LLVM 23, and a clang older than its profile refuses it
+clang --target=armv7a-none-eabihf "-fprofile-instr-use=$REPO/vita/pgo/fifastreet.profdata" -fsyntax-only -x c /dev/null 2> /dev/null ||
+	fail "clang $(clang -dumpversion) cannot read vita/pgo/fifastreet.profdata or has no ARM target: clang and lld 23 or newer are needed"
 [ -n "${VITASDK:-}" ] && [ -x "$VITASDK/bin/arm-vita-eabi-gcc" ] || fail "VITASDK is not set (see https://vitasdk.org)"
 export PATH="$VITASDK/bin:$PATH"
 for lib in vitashark mathneon SceShaccCgExt taihen_stub; do

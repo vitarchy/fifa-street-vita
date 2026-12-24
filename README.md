@@ -17,13 +17,14 @@ rebuilt for the console.
 - **Targets 60 fps**, with the picture capped at 60. How close each venue gets is in
   [Performance](#performance), measured on a real Vita.
 - **Native resolution, 960x544**, with 2x multisampling (MSAA).
-- Music, commentary, sound effects and movies.
+- Music, sound effects, movies and the match commentary, in English, French or German
+  (the disc's three: there is no Spanish commentary).
 - **English, French, German and Spanish**, chosen on the first start or in OPTIONS → SELECT
   LANGUAGE. The first three are the disc's own. The Spanish texts are this port's: the
   Xbox disc has none, so they were translated again, with the names of the modes and
   menus taken from pictures of the game's Spanish edition.
 - Saves, kept on the memory card, the same ones in every language.
-- **Optional HD texture pack** (separate download, see below): venues, balls, kits,
+- **HD texture pack, optional but highly recommended** (separate download, see below): venues, balls, kits,
   scoreboard and menus upscaled with AI, and the Vita's own buttons in the menus and
   loading screens. The players' faces are the game's own.
 - **All 10 venues**, and an option that unlocks everything from the start.
@@ -42,8 +43,9 @@ rebuilt for the console.
   French, German). Other regions and the PS2 and GameCube versions do not work: the
   port checks the game's executable at start-up and tells you if yours is a different
   one.
-- **About 1.1 GB free** on `ux0:` (see [Getting the files](#getting-the-files)), with
-  the HD texture pack.
+- **About 1.9 GB free** on `ux0:` for the whole game and the HD texture pack, or 1.1 GB
+  without the French and German commentary (see [Getting the files](#getting-the-files)).
+  The files go on `ux0:`; `uma0:` and `imc0:` are not looked at.
 - **For the best speed:** the processor at **500 MHz**, with an overclocking plugin,
   and **CapUnlocker**, which gives the game the Vita's fourth core. The game works
   without them, but slower: every figure below was measured with both.
@@ -57,8 +59,8 @@ of your own dump with [extract-xiso](https://github.com/XboxDev/extract-xiso):
 extract-xiso "FIFA Street.iso"
 ```
 
-You get a folder with **`default.xbe`** and a **`data`** folder. Those two are all the
-port needs.
+You get a folder with **`default.xbe`** and a **`data`** folder (1.7 GB). Those two are
+all the port needs.
 
 To save space, two files of `data/audio` can stay out: `pbpdat_f.big` and `pbpdat_d.big`,
 the French and German commentary (about 780 MB together). Without them the commentary is
@@ -78,6 +80,9 @@ The first time each venue is shown the port prepares some graphics and keeps the
 the game can hitch a little the first time only.
 
 ### HD texture pack (optional)
+
+Highly recommended: the game looks much better with it, and the speed in
+[Performance](#performance) was measured with it.
 
 A separate download, `fifa-street-vita-hd-textures-1.0.zip`. It is not kept in this
 repository: the link and its SHA-256 are in the notes of each release.
@@ -114,6 +119,8 @@ ux0:data/fifastreet/
 | "This default.xbe is not the one of FIFA Street for Xbox, European version" | Your copy is of another region or has a modified executable |
 | "libshacccg.suprx is not installed" | Get it with ShaRKBR33D (see What you need) |
 | Slower than the table below | Check that the processor runs at 500 MHz and that CapUnlocker is installed |
+| A line of `env.txt` does nothing | Check that the file is not called `env.txt.txt`, and that the line is written as in [Options](#options) |
+| It closes or stops with all of the above right | Copy the `data` folder again: a copy cut short leaves files missing or incomplete |
 
 ## Controls
 
@@ -155,6 +162,10 @@ HD texture pack, capped at 60 fps. The buttons were pressed by a script, not a p
 After the first 20 seconds of each match. Counting everything, 98 % of the frames were on time.
 It is one match per venue, and no two matches are the same: expect a few points up or down.
 
+The table was measured the day before the release. The released build draws the players'
+shadows in more situations, and the three venues measured again with it came out about one
+point lower: Marseille 98.5 %, Barcelona 98.6 %, Nigeria 98.6 %.
+
 The first seconds of a match are the hardest, while its textures load. Most of the slower
 moments come from many players on the screen at once.
 
@@ -176,6 +187,8 @@ Lines of a text file, `ux0:data/fifastreet/env.txt`. The game reads it at start-
   [Controls](#controls) for the Vita's buttons.
 - The Spanish texts were made with the help of an AI and checked on the console, but not
   every line of the game has been seen: if one reads wrong, please say so.
+- To change the language, use OPTIONS → SELECT LANGUAGE and answer YES when the game asks
+  to keep the changes: the language is kept with your save too.
 - Saves made on a real Xbox have not been tried.
 - Only the European version works.
 
@@ -203,7 +216,8 @@ were playing and what you were doing.
 ## Building from source
 
 You need Linux (or WSL), `git`, `cmake`, `ninja`, `make`, `python3` with `capstone`,
-`clang`, `lld`, and [VitaSDK](https://vitasdk.org) with
+`clang` and `lld` 23 or newer (the profile in `vita/pgo` was written by LLVM 23 and an
+older clang cannot read it; the script checks), and [VitaSDK](https://vitasdk.org) with
 `vdpm vitaShaRK math-neon SceShaccCgExt taihen`. Then:
 
 ```sh

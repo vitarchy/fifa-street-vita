@@ -150,6 +150,7 @@ static uint32_t s_fg_dirty, s_fg_f0;
 static GLuint s_fg_pprog; static GLint s_fg_ploc; static int s_fg_pw, s_fg_ph;
 static GLuint s_nimg_tex, s_nimg_fbo; static int s_nimg_w, s_nimg_h;
 static GLuint s_fdel[4][256]; static uint32_t s_nfdel[4];
+static uint8_t s_fdel_rb[256];      // fifastreet: which of s_fdel[3] are renderbuffers. It was their top bit, and on the Vita the names are addresses
 
 /* stats */
 static uint32_t s_fs_frames, s_fs_doubled, s_fs_notkept, s_fs_dirty, s_fs_noprev, s_fs_cut, s_fs_off,
@@ -595,7 +596,10 @@ static void fg_misc(const uint32_t *q)
         uint32_t k = q[1] & 3u, i;
         if (q[1] == 4u) k = 3;   /* (renderbuffers share the framebuffers' list: see fg_deletes) */
         for (i = 0; i < q[2]; i++) {
-            if (s_nfdel[k] < 256u) s_fdel[k][s_nfdel[k]++] = q[3 + i] | (q[1] == 4u ? 0x80000000u : 0u);
+            if (s_nfdel[k] < 256u) {
+                if (k == 3) s_fdel_rb[s_nfdel[k]] = q[1] == 4u;
+                s_fdel[k][s_nfdel[k]++] = q[3 + i];
+            }
             else goto del_now;
         }
         break;
@@ -620,8 +624,8 @@ static void fg_deletes(void)
     uint32_t i;
     /* (framebuffers before what they have attached, as the renderer deleted them) */
     for (i = 0; i < s_nfdel[3]; i++) {
-        GLuint id = s_fdel[3][i] & 0x7FFFFFFFu;
-        if (s_fdel[3][i] & 0x80000000u) glDeleteRenderbuffers(1, &id); else glDeleteFramebuffers(1, &id);
+        GLuint id = s_fdel[3][i];
+        if (s_fdel_rb[i]) glDeleteRenderbuffers(1, &id); else glDeleteFramebuffers(1, &id);
     }
     if (s_nfdel[2]) glDeleteVertexArrays((GLsizei)s_nfdel[2], s_fdel[2]);
     if (s_nfdel[1]) glDeleteBuffers((GLsizei)s_nfdel[1], s_fdel[1]);

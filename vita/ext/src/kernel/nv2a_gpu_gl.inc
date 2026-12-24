@@ -1563,6 +1563,7 @@ typedef struct {
     int cw, ch;             /* the part of it the last frame drew into (dynamic resolution) */
     uint32_t rs_gen;        /* the render scale it was made for */
     // fifastreet: draws into it this frame and the one before; the wide back buffer that stands for it (below)
+    uint32_t last_read;     // fifastreet: the last frame it was sampled or shown (gpu_rt_forget)
     uint32_t n_draws, n_draws_before, alias_va, alias_frame, alias_split, clear_due, clear_color;   // (n_draws: the ones that are not copies of the back buffer)
 } GpuRT;
 
@@ -1832,7 +1833,7 @@ static GLuint gpu_depth_for(uint32_t zva, int w, int h)
         if (s_depths[i].va == zva)
             break;
     if (i == s_ndepths) {
-        if (s_ndepths == 16) i = (int)(zva >> 12) & 15; else s_ndepths++;
+        if (s_ndepths == 16) { i = (int)(zva >> 12) & 15; glDeleteRenderbuffers(1, &s_depths[i].rb); s_rt_epoch++; } else s_ndepths++;
     } else {
         glDeleteRenderbuffers(1, &s_depths[i].rb);
         s_rt_epoch++;
@@ -1893,14 +1894,17 @@ static GpuRT *gpu_rt_for(uint32_t va, int w, int h)
         { glDeleteTextures(1, &rt->tex); gpu_tb_forget(); }
         rt->fbo = rt->tex = 0;
     }
-    if (rt && (rt->w < w || rt->h < h)) {
+    if (rt && rt->tex && (rt->w < w || rt->h < h)) {
         glDeleteFramebuffers(1, &rt->fbo);
         { glDeleteTextures(1, &rt->tex); gpu_tb_forget(); }
         rt->fbo = rt->tex = 0;
     }
     if (!rt) {
         int i, oldest = 0;
-        if (s_nrts < GPU_MAX_RT)
+        for (i = 0; i < s_nrts && s_rts[i].va != 0xFFFFFFFFu; i++) { }
+        if (i < s_nrts)
+            rt = &s_rts[i];                     // fifastreet: one that gpu_rt_forget let go
+        else if (s_nrts < GPU_MAX_RT)
             rt = &s_rts[s_nrts++];
         else {
             for (i = 1; i < s_nrts; i++)
@@ -1970,6 +1974,36 @@ static GpuRT *s_zrt;                   /* the surface the depth buffer was last 
 static struct { GpuRT *rt; uint32_t va, param, color, zs, zf; } s_cl_due;
 static GpuRT *s_rt_bound;              // (the target the last bind left)
 static void gpu_clear_due(GpuRT *rt);
+
+// A new match: the title makes its targets again at other addresses, and the ones of the match before (5 to 6 MB the 640x480
+// one, with its depth) were never let go. A texture put where one of them was would be drawn with its old picture, too. Not
+// the back buffer, nor what has been drawn, read or shown in the last two seconds. FIFS_RT_KEEP=1: as before
+static void gpu_rt_forget(void)
+{
+	int i, k, n = 0;
+	{ const char *e = getenv("FIFS_RT_KEEP"); if (e && e[0] == '1') return; }
+	for (i = 0; i < s_nrts; i++) {
+		GpuRT *rt = &s_rts[i];
+		if (!rt->tex || rt->w >= 1024 || rt == s_cl_due.rt || s_gpu_frame - rt->last_frame <= 120 || s_gpu_frame - rt->last_read <= 120) continue;
+		glDeleteFramebuffers(1, &rt->fbo);
+		glDeleteTextures(1, &rt->tex);
+		gpu_tb_forget();
+		if (s_zrt == rt) s_zrt = NULL;
+		if (s_rt_bound == rt) s_rt_bound = NULL;
+		memset(rt, 0, sizeof(*rt));
+		rt->va = 0xFFFFFFFFu;
+		n++;
+	}
+	if (!n) return;
+	for (i = 0; i < s_ndepths; ) {          // and the depth buffers no target has
+		for (k = 0; k < s_nrts && !(s_rts[k].tex && s_rts[k].depth == s_depths[i].rb); k++) { }
+		if (k < s_nrts) { i++; continue; }
+		glDeleteRenderbuffers(1, &s_depths[i].rb);
+		s_depths[i] = s_depths[--s_ndepths];
+	}
+	s_rt_epoch++;
+	fprintf(stderr, "[GPU] a new venue: %d render targets let go\n", n);
+}
 
 /* Bind the surface the title is drawing into, with its depth buffer. */
 static GpuRT *gpu_bind_surface_now(int want_depth)
@@ -3029,11 +3063,13 @@ void nv2a_hd_warm(const char *name)
 	__atomic_store_n(&s_warm_asked, 1, __ATOMIC_RELEASE);
 }
 
+static void vc_forget(void);
+
 // Once a frame: the list of a stadium just opened, and the next ones of it on their way
 static void gpu_hd_warm_step(void)
 {
 	static char now[16];
-	int i, k;
+	int k;
 	if (__atomic_load_n(&s_warm_asked, __ATOMIC_ACQUIRE)) {
 		// (the title opens it four times in a row)
 		if ((strcmp(now, s_warm_ask) || s_gpu_frame - s_warm_frame > 600) && !s_warm_flying) {
@@ -3041,6 +3077,8 @@ static void gpu_hd_warm_step(void)
 			char at[256], name[16];
 			FILE *f;
 			unsigned key, dims;
+			vc_forget();
+			gpu_rt_forget();
 			gpu_hd_warm_drop(HD_WARM);
 			pthread_mutex_lock(&s_hd_lock);
 			s_warm_n = s_warm_next = 0;
@@ -3058,8 +3096,8 @@ static void gpu_hd_warm_step(void)
 				while (fscanf(f, "%15s %x %x", name, &key, &dims) == 3 && s_warm_n < HD_WARM) {
 					const HdEnt *n = strcmp(name, now) ? NULL : gpu_hd_find(key, dims);
 					if (!n) continue;
-					for (i = 0; i < s_ntexs && !(s_texs[i].tex && s_texs[i].hd_ent == n); i++) { }
-					if (i < s_ntexs) continue;      // still there from the last match
+					// (one still there from the last match counts for nothing: it is the first to go for want of memory, and was
+					// read again once the match was on: 6 MB of them, up to 5 s, whenever a stadium came twice in a row)
 					s_warm[s_warm_n].ent = n;
 					s_warm[s_warm_n].gpu = NULL;
 					s_warm[s_warm_n].state = 0;
@@ -3296,6 +3334,11 @@ static void gpu_hd_poll(void)
 {
     int i;
     if (s_hd_n > 0) gpu_hd_warm_step();
+    else if (__atomic_load_n(&s_warm_asked, __ATOMIC_ACQUIRE)) {   // (no HD pictures: only the meshes)
+        vc_forget();
+        gpu_rt_forget();
+        __atomic_store_n(&s_warm_asked, 0, __ATOMIC_RELEASE);
+    }
     if (s_hd_n <= 0 || !s_hd_waiting)
         i = HD_QUEUE;
     else
@@ -3537,6 +3580,7 @@ static int gpu_bind_tex(int st, float scale[2])
     }
     if (rt && rt->tex) {
         uint32_t c = t->color;
+        rt->last_read = s_gpu_frame;
         if (c == 0x07 || c == 0x1E || c == 0x05 || c == 0x11 || c == 0x03 || c == 0x1C) {
             scale[2] = 1.0f;
             s_stage_amin[st & 3] = 255;
@@ -5202,6 +5246,7 @@ static int gpu_flip_inner(uint32_t fb_va)
     if (!gpu_ready)
         return 0;
     rt = gpu_rt_find(fb_va);
+    if (rt) rt->last_read = s_gpu_frame;
     {   // fifastreet: the draw counts of every target, for the next frame
         int k;
         for (k = 0; k < s_nrts && k < GPU_MAX_RT; k++)   // (the two front buffers take turns: a frame without draws does not count)
@@ -7629,6 +7674,18 @@ static inline VcEntry *vc_place(VcEntry *old, VcEntry *unused)
 	if (unused && (!old || s_gpu_frame - old->last_frame < 3600)) return unused;
 	if (old && old->rec >= 0 && s_vc_rec[old->rec].entry == (int32_t)(old - s_vc)) s_vc_rec[old->rec].entry = -1;	// its copy leaves with the ring
 	return old;
+}
+
+// A new match: the meshes of the one before are in other places of the memory by now, and only made every search longer. Their copies
+// stay in the ring until it comes round, as the chip may still be reading them. FIFS_VC_KEEP=1: as before
+static void vc_forget(void)
+{
+	{ const char *e = getenv("FIFS_VC_KEEP"); if (s_vc_on <= 0 || (e && e[0] == '1')) return; }
+	uint32_t i, n = 0;
+	for (i = 0; i < VC_SLOTS; i++) n += s_vc[i].used;
+	memset(s_vc, 0, sizeof(s_vc));
+	for (i = 0; i < s_vc_rec_n; i++) s_vc_rec[(s_vc_rec_head + i) % VC_RECS].entry = -1;
+	fprintf(stderr, "[GPU] a new venue: %u meshes forgotten\n", n);
 }
 
 /* The record at the front of the queue -- the next one in arena order from

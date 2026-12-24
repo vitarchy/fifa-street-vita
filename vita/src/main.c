@@ -80,13 +80,20 @@ static void load_settings(const char *path) {
 	if (!f)
 		return;
 	while (fgets(line, sizeof(line), f)) {
-		line[strcspn(line, "\r\n")] = 0;
-		char *value = strchr(line, '=');
-		if (!value || line[0] == '#')
+		// What a text editor leaves: the mark at the start of the file, spaces around the name and the value
+		char *name = line + (memcmp(line, "\xEF\xBB\xBF", 3) ? 0 : 3);
+		name += strspn(name, " \t");
+		name[strcspn(name, "\r\n")] = 0;
+		char *value = strchr(name, '=');
+		if (!value || name[0] == '#')
 			continue;
 		*value++ = 0;
-		setenv(line, value, 1);
-		fprintf(stderr, "%s=%s\n", line, value);
+		name[strcspn(name, " \t")] = 0;
+		value += strspn(value, " \t");
+		for (char *end = value + strlen(value); end > value && strchr(" \t", end[-1]); )
+			*--end = 0;
+		setenv(name, value, 1);
+		fprintf(stderr, "%s=%s\n", name, value);
 	}
 	fclose(f);
 }

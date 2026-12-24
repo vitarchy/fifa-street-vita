@@ -286,6 +286,38 @@
  GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not supported natively by sceGxm is used
  
  #ifndef INDICES_DRAW_SPEEDHACK
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -282,6 +282,9 @@
+ #ifndef DEPTH_STENCIL_HACK
+ 			if (fb->depthbuffer_ptr) {
+ 				mark_as_dirty(fb->depthbuffer_ptr->depthData);
++				if (fb->depthbuffer_ptr->stencilData) { // fifastreet: its stencil was never freed
++					mark_as_dirty(fb->depthbuffer_ptr->stencilData);
++				}
+ 			}
+ #endif
+ 		}
+@@ -366,6 +369,9 @@
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+ 		mark_as_dirty(fb->depthbuffer_ptr->depthData);
++		if (fb->depthbuffer_ptr->stencilData) { // fifastreet: its stencil was never freed
++			mark_as_dirty(fb->depthbuffer_ptr->stencilData);
++		}
+ #endif
+ 	}
+ 	fb->depthbuffer_ptr = NULL;
+@@ -398,6 +404,9 @@
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+ 		mark_as_dirty(fb->depthbuffer_ptr->depthData);
++		if (fb->depthbuffer_ptr->stencilData) { // fifastreet: its stencil was never freed
++			mark_as_dirty(fb->depthbuffer_ptr->stencilData);
++		}
+ #endif
+ 		fb->depthbuffer_ptr = NULL;
+ 	}
 --- a/source/gxm.c
 +++ b/source/gxm.c
 @@ -155,13 +155,13 @@
@@ -710,6 +742,16 @@
  extern void *gxm_color_surfaces_addr[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces memblock starting addresses
  extern SceGxmColorSurface gxm_color_surfaces[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces
  extern unsigned int gxm_back_buffer_index; // Display back buffer id
+@@ -1380,6 +1384,9 @@
+ 			if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+ 				mark_as_dirty(fb->depthbuffer_ptr->depthData);
++				if (fb->depthbuffer_ptr->stencilData) { // fifastreet: its stencil was never freed
++					mark_as_dirty(fb->depthbuffer_ptr->stencilData);
++				}
+ #endif
+ 				fb->depthbuffer_ptr = NULL;
+ 				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
 --- a/source/textures.c
 +++ b/source/textures.c
 @@ -1494,6 +1494,10 @@
@@ -723,6 +765,16 @@
  		case GL_ETC1_RGB8_OES:
  #ifndef DISABLE_HW_ETC1
  			if (target == GL_TEXTURE_2D) {
+@@ -1828,6 +1832,9 @@
+ 							gpu_free_texture(&texture_slots[i]);
+ 							if (fb->depthbuffer_ptr) {
+ 								mark_as_dirty(fb->depthbuffer_ptr->depthData);
++								if (fb->depthbuffer_ptr->stencilData) { // fifastreet: its stencil was never freed
++									mark_as_dirty(fb->depthbuffer_ptr->stencilData);
++								}
+ 								fb->depthbuffer_ptr = NULL;
+ 								fb->depthbuffer_state = DEPTHBUFFER_MISSING;
+ 							}
 --- a/source/utils/debug_utils.h
 +++ b/source/utils/debug_utils.h
 @@ -31,7 +31,9 @@
