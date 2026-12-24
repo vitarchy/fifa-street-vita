@@ -1,0 +1,238 @@
+diff --git i/src/kernel/xbox_memory_layout.c w/src/kernel/xbox_memory_layout.c
+index 36739a1..22f284a 100644
+--- i/src/kernel/xbox_memory_layout.c
++++ w/src/kernel/xbox_memory_layout.c
+@@ -747,7 +747,7 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32)
+     (void)old;
+     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
+     if (g_ac97_hsize < AC97_TRAP_BYTES)
+@@ -866,6 +866,13 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
+     if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
+         return g_apu_state
+             && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
++#if defined(__linux__) && defined(__x86_64__)
++    {
++        extern int xbox_PgraphPosixFault(void *ucv, uintptr_t fault);
++        if (xbox_PgraphPosixFault(ucv, fault))
++            return 1;
++    }
++#endif
+     if (xbox_Ac97PosixFault(ucv, fault))
+         return 1;
+     if (xbox_OhciOwnsAddress(va))
+@@ -1508,7 +1515,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
+ #define PGRAPH_NSOURCE_NOTIFY  (1u << 0)
+ #define PMC_INTR_PGRAPH        (1u << 12)
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+ static char *g_pgraph_page;
+ static CRITICAL_SECTION g_pgraph_cs;          /* the page's open window */
+ static HANDLE g_pgraph_acked;
+@@ -1545,6 +1552,7 @@ static void pgraph_intr_settled(uint32_t v)
+         InterlockedAnd(pmc, (LONG)~PMC_INTR_PGRAPH);
+ }
+ 
++#if defined(_WIN32)
+ static LONG CALLBACK pgraph_write_veh(PEXCEPTION_POINTERS ep)
+ {
+     DWORD code = ep->ExceptionRecord->ExceptionCode;
+@@ -1588,6 +1596,40 @@ static LONG CALLBACK pgraph_write_veh(PEXCEPTION_POINTERS ep)
+     }
+     return EXCEPTION_CONTINUE_SEARCH;
+ }
++#else
++/* The POSIX half: the store is emulated on the open page, as the AC'97 trap
++ * does, so there is no single step. Called from xbox_PosixMmioFault. */
++int xbox_PgraphPosixFault(void *ucv, uintptr_t fault)
++{
++    uintptr_t base = (uintptr_t)g_pgraph_page;
++    uint32_t before;
++    DWORD old;
++    int ok;
++
++    if (!base || fault < base || fault >= base + 0x1000)
++        return 0;
++    EnterCriticalSection(&g_pgraph_cs);
++    if (!VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old)) {
++        LeaveCriticalSection(&g_pgraph_cs);
++        return 0;
++    }
++    before = PG_REG(PGRAPH_INTR_OFF);
++    ok = mmio_emulate_x86_64((ucontext_t *)ucv, (uint32_t)(fault - base),
++                             g_pgraph_page, ac97_posix_rd, ac97_posix_wr);
++    if (ok && fault + 4 > base + PGRAPH_INTR_OFF
++           && fault < base + PGRAPH_INTR_OFF + 4) {
++        /* What the write left is what it wrote: those bits clear. */
++        uint32_t v = before & ~PG_REG(PGRAPH_INTR_OFF);
++        PG_REG(PGRAPH_INTR_OFF) = v;
++        pgraph_intr_settled(v);
++    }
++    if (pgraph_trap_over())
++        SetEvent(g_pgraph_acked);
++    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
++    LeaveCriticalSection(&g_pgraph_cs);
++    return ok;
++}
++#endif
+ 
+ static void pgraph_trap_init(void)
+ {
+@@ -1600,7 +1642,10 @@ static void pgraph_trap_init(void)
+         InitializeCriticalSection(&g_pgraph_cs);
+         g_pgraph_acked = CreateEventW(NULL, FALSE, FALSE, NULL);
+         /* First, before the title's crash reporter, as for AC'97. */
+-        if (g_pgraph_acked && AddVectoredExceptionHandler(1, pgraph_write_veh)
++        if (g_pgraph_acked
++#if defined(_WIN32)
++                && AddVectoredExceptionHandler(1, pgraph_write_veh)
++#endif
+                 && VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old))
+             on = 1;
+         fprintf(stderr, "  [GPU] software-method traps %s\n",
+@@ -1685,7 +1730,11 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+                 xbox_Nv2aRaiseGpuIrq();
+                 raised = now;
+             }
++#if defined(_WIN32)
+             YieldProcessor();
++#else
++            __builtin_ia32_pause();
++#endif
+         }
+     }
+ 
+diff --git i/src/platform/mmio_decode_x86_64.h w/src/platform/mmio_decode_x86_64.h
+index 1f9836e..82dbda5 100644
+--- i/src/platform/mmio_decode_x86_64.h
++++ w/src/platform/mmio_decode_x86_64.h
+@@ -16,7 +16,8 @@
+  *
+  * Covered forms: MOV 88/89 8A/8B, MOV moffs A0-A3, MOVZX 0F B6/B7, MOVSX
+  * 0F BE/BF, MOV r/m,imm C6/C7, MOVD/MOVQ 0F 6E/7E between XMM and r/m, and
+- * MOVUPS/MOVAPS 0F 10/11 (four dword accesses). Anything else returns 0 and
++ * MOVUPS/MOVAPS 0F 10/11 (four dword accesses), and the ALU and TEST forms
++ * 00-3B, 80/81/83, 84/85, F6/F7 /0. Anything else returns 0 and
+  * logs the faulting RIP plus the first eight opcode bytes once per unique
+  * opcode -- stepping an instruction that was not understood corrupts the
+  * guest silently, which is far worse than a fault naming the opcode.
+@@ -203,6 +204,43 @@ static inline uint64_t mmio_x86_imm(const uint8_t *p, int size, int *len)
+                                       | ((uint32_t)p[3] << 24));
+ }
+ 
++/* ADD OR ADC SBB AND SUB XOR CMP (the x86 group-1 numbering) and TEST (8), with
++ * the flags the instruction would leave. Returns the result. */
++static inline uint64_t mmio_x86_alu(mmio_ctx_t *uc, int op, uint64_t a,
++                                    uint64_t b, int size)
++{
++    uint64_t mask = mmio_x86_size_mask(size), sign = 1ULL << (size * 8 - 1);
++    uint64_t fl = (uint64_t)uc->uc_mcontext.gregs[REG_EFL];
++    uint64_t r, cin = (op == 2 || op == 3) ? (fl & 1) : 0;
++    int cf = 0, of = 0;
++
++    a &= mask;
++    b &= mask;
++    switch (op) {
++    case 0: case 2:
++        r = (a + b + cin) & mask;
++        cf = r < a || (cin && r == a);
++        of = ((a ^ r) & (b ^ r) & sign) != 0;
++        break;
++    case 1: r = a | b; break;
++    case 4: case 8: r = a & b; break;
++    case 6: r = a ^ b; break;
++    default:                                    /* SBB, SUB, CMP */
++        r = (a - b - cin) & mask;
++        cf = a < b || (cin && a == b);
++        of = ((a ^ b) & (a ^ r) & sign) != 0;
++        break;
++    }
++    fl &= ~(uint64_t)0x8D5;                     /* OF SF ZF AF PF CF */
++    fl |= (uint64_t)cf | ((uint64_t)of << 11);
++    if (!r) fl |= 0x40;
++    if (r & sign) fl |= 0x80;
++    if (!__builtin_parity((unsigned)(r & 0xFF))) fl |= 4;
++    if (op != 1 && op != 4 && op != 6 && op != 8) fl |= (a ^ b ^ r) & 0x10;
++    uc->uc_mcontext.gregs[REG_EFL] = (greg_t)fl;
++    return r;
++}
++
+ /* One-shot diagnostic: one line per unique opcode prefix, not per fault. A
+  * title can take thousands of faults on a form that is not decoded, and a
+  * line per fault both floods the log and hides the other forms. */
+@@ -286,7 +324,70 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
+     op = ip + prefix;
+     size = rex_w ? 8 : (has66 ? 2 : 4);
+ 
++    /* ALU r/m,r and r,r/m: 00-3B, low three bits 0-3 */
++    if (op[0] < 0x40 && (op[0] & 7) < 4) {
++        int alu = op[0] >> 3, to_reg = op[0] & 2;
++
++        if (!(op[0] & 1))
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        v = rd(dev, off, size);
++        imm = mmio_x86_read_operand_reg(uc, reg, size, has_rex);
++        v = to_reg ? mmio_x86_alu(uc, alu, imm, v, size)
++                   : mmio_x86_alu(uc, alu, v, imm, size);
++        if (alu != 7) {
++            if (to_reg)
++                mmio_x86_write_operand_reg(uc, reg, v, size, has_rex);
++            else
++                wr(dev, off, v, size);
++        }
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
+     switch (op[0]) {
++    case 0x80:                                  /* ALU r/m8, imm8 */
++    case 0x81:                                  /* ALU r/m, imm */
++    case 0x83:                                  /* ALU r/m, imm8 sign-extended */
++    case 0xF6:                                  /* TEST r/m8, imm8 */
++    case 0xF7: {                                /* TEST r/m, imm */
++        int test = op[0] >= 0xF6;
++
++        if (op[0] == 0x80 || op[0] == 0xF6)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, 0, rex_b, &mod, &reg, &rm, &rip_rel);
++        if (mod == 3 || (test && reg > 1))
++            goto undecoded;
++        if (op[0] == 0x83) {
++            imm = (uint64_t)(int64_t)(int8_t)op[1 + mlen];
++            ilen = 1;
++        } else {
++            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
++        }
++        v = mmio_x86_alu(uc, test ? 8 : reg, rd(dev, off, size), imm, size);
++        if (!test && reg != 7)
++            wr(dev, off, v, size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
++        return 1;
++    }
++
++    case 0x84:                                  /* TEST r/m8, r8 */
++    case 0x85: {                                /* TEST r/m, r */
++        if (op[0] == 0x84)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        mmio_x86_alu(uc, 8, rd(dev, off, size),
++                     mmio_x86_read_operand_reg(uc, reg, size, has_rex), size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
+     case 0x88:                                  /* MOV r/m8, r8   (store) */
+     case 0x89: {                                /* MOV r/m, r     (store) */
+         if (op[0] == 0x88)

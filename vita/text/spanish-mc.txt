@@ -1,0 +1,28 @@
+2.03.13
+2.08.04
+Continuar
+Continuar sin guardar
+Liberar espacio
+Sí
+No
+Cancelar
+No hay espacio suficiente en la tarjeta de memoria para guardar. Libera espacio (%1). 
+Cargando %1. No apagues la consola.
+No se ha podido cargar %1.
+No se ha podido leer la tarjeta de memoria %1. 
+Ya existe una partida guardada con este nombre. Si continúas, se sobrescribirá. ¿Seguro que quieres seguir?
+No hay espacio suficiente en la tarjeta de memoria para guardar.
+No hay espacio suficiente en %1 para guardar. Libera espacio (%2).
+¿Seguro que quieres sobrescribir esta partida guardada? 
+¿Seguro que quieres sobrescribir %1 en %2? 
+Guardando %1. No apagues la consola.
+Guardando en %1. No apagues la consola.
+No se ha podido guardar %1.
+No se ha podido escribir en la tarjeta de memoria %1. 
+¿Seguro que quieres borrar esta partida guardada? 
+Borrando %1. No apagues la consola.
+Borrando %1 de %2. No apagues la consola.
+No se ha podido borrar %1.
+No se ha podido borrar de la tarjeta de memoria %1.
+Tarjeta de memoria
+TM

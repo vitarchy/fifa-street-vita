@@ -1,0 +1,5 @@
+build/
+work/
+disc/
+*.vpk
+__pycache__/
