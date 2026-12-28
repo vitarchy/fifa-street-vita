@@ -44,9 +44,9 @@ import numpy as np
 P = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(P, "tools"))
-import texturas  # noqa: E402
+import textures  # noqa: E402
 
-DATA = texturas.DATA
+DATA = textures.DATA
 HARVEST = os.path.join(P, "work/hd/harvest")
 ARCHIVES = ("preloadz.big", "models.big")
 # Columns of xdbplayr.adf (found by comparing rows with what the game hands to its mixing functions)
@@ -72,11 +72,11 @@ K255, K360, K01, K128, K6 = bits(0x3B808081), bits(0x3B360B61), bits(0x3C23D70A)
 
 
 def walk(path, d):
-	"""texturas.walk plus BIG3 (three-byte offsets), which is what preloadz.big is"""
+	"""textures.walk plus BIG3 (three-byte offsets), which is what preloadz.big is"""
 	if d[1:2] == b"\xfb" and d[:1] in (b"\x10", b"\x11"):
-		d = texturas.unpack(d)
+		d = textures.unpack(d)
 	if d[:4] != b"BIG3":
-		yield from texturas.walk(path, d)
+		yield from textures.walk(path, d)
 		return
 	pos = 16
 	for _ in range(struct.unpack(">I", d[8:12])[0]):

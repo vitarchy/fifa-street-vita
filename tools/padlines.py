@@ -800,7 +800,7 @@ def pack(out):
 	sys.path.insert(0, os.path.join(P, "tools"))
 	import hd
 	import padart
-	import texturas
+	import textures
 	if getattr(padart, "padlines", None) is None:
 		sys.exit("padart.py still draws the console where the Xbox pad was: work/hd/pads/padart.diff first")
 	index = {}
@@ -809,7 +809,7 @@ def pack(out):
 		o, key, dims = screen.picture()
 		if (key, dims) in index:
 			continue        # (the two screens have the same picture)
-		t = texturas.Tex(name, screen.part("xsh"), o)
+		t = textures.Tex(name, screen.part("xsh"), o)
 		assert key == hd.key_function()(t.pal, 256, hd.key_function()(t.data, t.size0 // 4, 2166136261)) and dims == t.nv << 24 | t.w << 12 | t.h
 		im = padart.loading(hd.disc_rgba(t), int(name[-1]))
 		with tempfile.TemporaryDirectory() as tmp:

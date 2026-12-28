@@ -17,7 +17,7 @@ Reads work/disc and work/hd/harvest only; nothing of it leaves this PC. The port
 (nv2a_gpu_gl.inc, gpu_hd_*): FIFS_HD_PACK=<file>, on the Vita ux0:data/fifastreet/hd.pak.
 
 Where the pictures come from
-  disc     every SHPX picture (tools/texturas.py). Their bytes in memory are the disc's, so the
+  disc     every SHPX picture (tools/textures.py). Their bytes in memory are the disc's, so the
            key (FNV-1a over the words of level 0, then the palette's) is worked out without playing.
   harvest  what the game makes in memory and the disc does not hold: kits (layers, tint and skin put
            together, one per player), the scoreboard's sheet (it carries both teams' flags), letter
@@ -79,7 +79,7 @@ from PIL import Image, ImageFilter
 P = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(P, "tools"))
-import texturas  # noqa: E402
+import textures  # noqa: E402
 
 HD = os.path.join(P, "work/hd")
 CACHE = os.path.join(HD, "cache")
@@ -99,21 +99,21 @@ MODEL_ALPHA = "realesr-animevideov3-x4"
 # kind: (order, model, smaller levels, wrapped edges)
 # smaller levels: False none, True averaged from the picture, "game" the game's own from its size down
 KINDS = {
-	"marcador": (0, "realesr-animevideov3-x4", False, False),
-	"texto": (1, "realesr-animevideov3-x4", False, False),
-	"menús": (2, "realesr-animevideov3-x4", False, False),
-	"estadios": (3, "4xLSDIRCompactC3", "game", True),
+	"scoreboard": (0, "realesr-animevideov3-x4", False, False),
+	"text": (1, "realesr-animevideov3-x4", False, False),
+	"menus": (2, "realesr-animevideov3-x4", False, False),
+	"stadiums": (3, "4xLSDIRCompactC3", "game", True),
 	# (4xNomos8kSC left the balls nearly as soft as a plain enlargement: 1.1 times its edges; this one 1.8)
-	"balones": (4, "4xLSDIRCompactC3", "game", True),
-	"ropa": (5, "4xNomos8kSC", True, False),
+	"balls": (4, "4xLSDIRCompactC3", "game", True),
+	"clothes": (5, "4xNomos8kSC", True, False),
 }
-NEVER = ("caras", "pelo", "retratos", "camisetas", "pantalones", "otros modelos")
+NEVER = ("faces", "hair", "portraits", "shirts", "shorts", "other models")
 # Menu art with real players in it, by key (found by eye in the sheets)
 NEVER_KEYS = {0x4cdb231d}  # f_MAIN_i_0100 / 9: the three players of the main menu
 # Faces in a picture that does get enlarged, by key: those parts are only made bigger, never redrawn by a model
 FACES = {0x4d03748e: [(304, 130, 362, 206), (394, 78, 464, 169), (500, 116, 564, 186)],  # f_bg_press, the title screen
 	0xba3f2cf1: [(411, 130, 470, 206), (502, 78, 572, 169), (608, 116, 672, 186)]}  # f_bg_press_w
-# NV2A colour format -> SHPX type of texturas.py
+# NV2A colour format -> SHPX type of textures.py
 NV = {0x0C: "DXT1", 0x0E: "DXT3", 0x0B: "P8", 0x06: "ARGB"}
 
 KEY_C = "#include <stdint.h>\nuint32_t hd_key(const uint32_t *p, uint32_t n, uint32_t h) { uint32_t i; for (i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u; return h; }\n"
@@ -129,7 +129,7 @@ def key_function():
 	return f
 
 
-class Tex(texturas.Tex):
+class Tex(textures.Tex):
 	"""A disc texture with its smaller levels too: they follow level 0 in the file"""
 
 	def __init__(self, path, d, o):
@@ -137,7 +137,7 @@ class Tex(texturas.Tex):
 		self.more = d[o + 16 + self.size0:o + int.from_bytes(d[o + 1:o + 4], "little")] if self.levels > 1 and self.fmt in ("DXT1", "DXT3") else b""
 
 
-texturas.Tex = Tex
+textures.Tex = Tex
 
 
 class Pic:
@@ -206,7 +206,7 @@ def dxt_rgba(fmt, w, h, data):
 
 
 def disc_rgba(t, rows=False):
-	"""A texturas.Tex as an array (h, w, 4), RGBA; rows: its texels read as plain rows"""
+	"""A textures.Tex as an array (h, w, 4), RGBA; rows: its texels read as plain rows"""
 	w, h = t.w, t.h
 	if t.fmt in ("DXT1", "DXT3"):
 		return dxt_rgba(t.fmt, w, h, t.data)
@@ -235,7 +235,7 @@ def detail(rgba):
 
 def floor(p):
 	"""A stadium's pitch: half of what is on the screen (the skies are 512x256)"""
-	return p.kind == "estadios" and p.w == 1024 and p.h == 512
+	return p.kind == "stadiums" and p.w == 1024 and p.h == 512
 
 
 def pictures(log=None):
@@ -245,14 +245,14 @@ def pictures(log=None):
 	never = set(NEVER_KEYS)
 	if os.path.exists(os.path.join(HD, "never.txt")):
 		never = {int(line.split()[0], 16) for line in open(os.path.join(HD, "never.txt")) if line.strip() and line[0] != "#"}
-	for t in texturas.textures():
+	for t in textures.textures():
 		p = Pic()
-		p.kind, p.path, p.w, p.h, p.fmt, p.nv, p.levels = texturas.kind(t.path), t.path, t.w, t.h, t.fmt, t.nv, t.levels
+		p.kind, p.path, p.w, p.h, p.fmt, p.nv, p.levels = textures.kind(t.path), t.path, t.w, t.h, t.fmt, t.nv, t.levels
 		p.key = key(t.data, t.size0 // 4, 2166136261)
 		if t.pal:
 			p.key = key(t.pal, 256, p.key)
 		p.tex = t
-		if p.kind in ("caras", "pelo"):
+		if p.kind in ("faces", "hair"):
 			faces.append(thumb(disc_rgba(t)))
 		if p.name() in seen:
 			seen[p.name()].paths.append(t.path)
@@ -271,12 +271,12 @@ def pictures(log=None):
 			continue
 		p.file = f
 		# (the scoreboard's sheet is 512 wide and carries both teams' flags; kits are 256 and 128)
-		p.kind = "texto" if p.nv == 0x0B else "otros" if p.nv != 0x06 else "marcador" if p.w == 512 else "ropa"
+		p.kind = "text" if p.nv == 0x0B else "others" if p.nv != 0x06 else "scoreboard" if p.w == 512 else "clothes"
 		# A harvested picture that is a disc face or its hair, as the game put it in memory
-		if p.kind == "ropa" and len(faces):
+		if p.kind == "clothes" and len(faces):
 			near = np.abs(faces - thumb(load(p))).mean(axis=(1, 2, 3)).min()
 			if near < 24:
-				p.kind, p.why = "caras", "a real player's face or hair"
+				p.kind, p.why = "faces", "a real player's face or hair"
 		seen[p.name()] = p
 		pics.append(p)
 	for p in pics:
@@ -285,13 +285,13 @@ def pictures(log=None):
 		if p.key in never:
 			p.why = "a real player's face or hair"
 		elif p.kind in NEVER or "/port.xsh/" in p.path:     # (port: the players' small portraits)
-			p.why = "a real player's face or hair" if p.kind not in ("camisetas", "pantalones", "otros modelos") else "a layer the game mixes in memory"
+			p.why = "a real player's face or hair" if p.kind not in ("shirts", "shorts", "other models") else "a layer the game mixes in memory"
 		elif p.kind not in KINDS:
 			p.why = "no rule for its kind"
 		# (mm01, mm02: loose copies of the smaller levels of the stadium picture before them)
-		elif p.w < 16 or p.h < 16 or p.w * p.h < (512 if p.kind == "estadios" and p.path.split("/")[-1][:2] != "mm" else 1024):
+		elif p.w < 16 or p.h < 16 or p.w * p.h < (512 if p.kind == "stadiums" and p.path.split("/")[-1][:2] != "mm" else 1024):
 			p.why = "tiny"
-		elif p.w * p.h > 1024 * 512 or (p.kind == "texto" and max(p.w, p.h) > 512):
+		elif p.w * p.h > 1024 * 512 or (p.kind == "text" and max(p.w, p.h) > 512):
 			p.why = "large already"
 		else:
 			a = load(p)
@@ -311,7 +311,7 @@ def budget(pics, log):
 	"""Every stadium picture at x2, and at x4 those that gain most for their memory, while each stadium stays within BUDGET"""
 	stadiums, used = collections.defaultdict(list), collections.Counter()
 	for p in pics:
-		p.stadiums = {q.split("/")[1] for q in p.paths if q.startswith("stadium/")} if p.kind == "estadios" else set()
+		p.stadiums = {q.split("/")[1] for q in p.paths if q.startswith("stadium/")} if p.kind == "stadiums" else set()
 		for s in p.stadiums:
 			stadiums[s].append(p)
 			used[s] += p.gpu_now() if p.why else p.gpu_hd()
@@ -322,7 +322,7 @@ def budget(pics, log):
 			for s in p.stadiums:
 				used[s] += more
 	for p in pics:
-		if p.kind == "balones":
+		if p.kind == "balls":
 			p.times = 4
 	for s, ps in sorted(stadiums.items()):
 		if log:
@@ -401,7 +401,7 @@ def fit(big, small, size, what):
 
 def model(p):
 	"""The menus' photographs, walls and flags get the stadiums' model: the one for drawings leaves them as they were"""
-	return KINDS["estadios"][1] if p.kind == "menús" and p.w * p.h >= 64 * 64 else KINDS[p.kind][1]
+	return KINDS["stadiums"][1] if p.kind == "menus" and p.w * p.h >= 64 * 64 else KINDS[p.kind][1]
 
 
 def encode(rgba, tmp, levels=False):
@@ -435,7 +435,7 @@ def own(p, fmt, data, amin, tmp):
 		else:
 			if fmt == 0x0C:
 				a[:, :, 3] = 255
-			f, _, lv = encode(np.dstack([bleed(a, p.kind == "estadios"), a[:, :, 3]]), tmp)
+			f, _, lv = encode(np.dstack([bleed(a, p.kind == "stadiums"), a[:, :, 3]]), tmp)
 			if f != fmt:    # (a level with no see-through texel in a picture that has them)
 				lv = b"".join(b"\xff\xff" + bytes(6) + lv[i:i + 8] for i in range(0, len(lv), 8))
 			if p.fmt == "DXT3" and fmt == 0x0F:
@@ -477,14 +477,14 @@ def build(kinds):
 			pics = [p for p in pics if p not in batch]
 			_, _, levels, wrap = KINDS[kind]
 			src = {p.name(): load(p) for p in batch}
-			pad = {n: np.pad(bleed(a, kind == "estadios"), ((PAD, PAD), (PAD, PAD), (0, 0)), "wrap" if wrap else "edge") for n, a in src.items()}
+			pad = {n: np.pad(bleed(a, kind == "stadiums"), ((PAD, PAD), (PAD, PAD), (0, 0)), "wrap" if wrap else "edge") for n, a in src.items()}
 			colour = enlarge(pad, model(batch[0]), tmp)
 			pad = {p.name(): np.pad(np.repeat(src[p.name()][:, :, 3:], 3, axis=2), ((PAD, PAD), (PAD, PAD), (0, 0)), "wrap" if wrap else "edge")
 				for p in batch if not p.opaque and src[p.name()][:, :, 3].min() != src[p.name()][:, :, 3].max()}
 			alpha = enlarge(pad, MODEL_ALPHA, tmp) if pad else {}
 			for p in batch:
 				a, size = src[p.name()], p.out_size()
-				rgb, ok = fit(colour.get(p.name()), bleed(a, kind == "estadios"), size, "colour")
+				rgb, ok = fit(colour.get(p.name()), bleed(a, kind == "stadiums"), size, "colour")
 				plain += not ok
 				if p.key in FACES:
 					m = Image.new("L", size)
@@ -533,11 +533,11 @@ def cached(p):
 
 
 def pack():
-	pics = [p for p in pictures() if not p.why and built(p) and p.kind != "marcador" or os.path.exists(os.path.join(CACHE, p.name() + ".pad"))]
+	pics = [p for p in pictures() if not p.why and built(p) and p.kind != "scoreboard" or os.path.exists(os.path.join(CACHE, p.name() + ".pad"))]
 	for f in glob.glob(os.path.join(CACHE, "*.part")):      # the scoreboard's sheet and flags (padart.py)
 		p = Pic()
 		k, nv, size = os.path.basename(f)[:-5].split("_")
-		p.key, p.nv, (p.w, p.h), p.kind, p.tex, p.path = int(k, 16), int(nv, 16), map(int, size.split("x")), "marcador", None, f
+		p.key, p.nv, (p.w, p.h), p.kind, p.tex, p.path = int(k, 16), int(nv, 16), map(int, size.split("x")), "scoreboard", None, f
 		p.fmt, p.levels = "ARGB", 1
 		pics.append(p)
 	pics.sort(key=lambda p: (p.key, p.nv << 24 | p.w << 12 | p.h))
@@ -573,7 +573,7 @@ def lists():
 	"""work/hd/hd.lst: which pictures of the pack each stadium has, the largest first; the port reads them while a match loads"""
 	rows = []
 	for p in pictures():
-		if p.why or p.kind != "estadios" or not built(p):
+		if p.why or p.kind != "stadiums" or not built(p):
 			continue
 		size = cached(p)[0]
 		for v in sorted(q.split(".")[0].lower() for q in p.stadiums):

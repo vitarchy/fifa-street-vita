@@ -5,7 +5,7 @@
 # ///
 """livearea.py -- The bubble and the LiveArea, from the title screen of the user's own disc
 
-Usage: tools/texturas.py png f_bg_press_w <dir>
+Usage: tools/textures.py png f_bg_press_w <dir>
        tools/livearea.py <dir>/<the picture>.png profile/vita
 
 Writes icon0.png (128x128), bg.png (840x500) and startup.png (280x158), 256 colours as the console asks.

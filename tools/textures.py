@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""texturas.py -- The disc's textures: what there is, which ones a dump used, and as PNG
+"""textures.py -- The disc's textures: what there is, which ones a dump used, and as PNG
 
-Usage: texturas.py list                     table by kind and format
-       texturas.py used <dump dir>          names the files of a RECOMP_TEX_DUMP and adds up their memory
-       texturas.py png <text> <out dir>     textures whose path contains <text>, as PNG (needs ImageMagick)
+Usage: textures.py list                     table by kind and format
+       textures.py used <dump dir>          names the files of a RECOMP_TEX_DUMP and adds up their memory
+       textures.py png <text> <out dir>     textures whose path contains <text>, as PNG (needs ImageMagick)
 
 Reads work/disc only. Textures live in EA's SHPX files, inside BIGF / C0FB archives with RefPack.
 """
@@ -125,13 +125,13 @@ def swizzle(x, y, w, h):
 def kind(path):
 	name = path.split("/")[-2]
 	if path.startswith("stadium/"):
-		return "estadios"
+		return "stadiums"
 	if path.startswith("models"):
 		tag = path.split("/")[-1].strip()
-		return {"star": "caras" if tag == "face" else "pelo", "tops": "camisetas", "bott": "pantalones", "ball": "balones"}.get(name[:4], "otros modelos")
+		return {"star": "faces" if tag == "face" else "hair", "tops": "shirts", "bott": "shorts", "ball": "balls"}.get(name[:4], "other models")
 	if path.startswith("frontend/ingame"):
-		return "marcador"
-	return "retratos" if name == "portl.xsh" else "menús"
+		return "scoreboard"
+	return "portraits" if name == "portl.xsh" else "menus"
 
 
 def textures():

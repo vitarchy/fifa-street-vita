@@ -32,7 +32,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(P, "tools"))
 import hd  # noqa: E402
 import padlines  # noqa: E402
-import texturas  # noqa: E402
+import textures  # noqa: E402
 
 SQUEEZE = (960 / 640) / (544 / 480)  # how much wider than tall the screen shows a texel
 ART = os.path.join(P, "work", "vitaart")  # vita.png and psexchar.pvf, from tools/vitaart.py
@@ -164,7 +164,7 @@ def loading(a, n):
 		a = fill(a, mask, (92, 262, 150, 50))
 		cx, cy, width = 198, 170, 206
 	with tempfile.TemporaryDirectory() as tmp:
-		x4 = hd.enlarge({"a": np.pad(a, ((hd.PAD, hd.PAD), (hd.PAD, hd.PAD), (0, 0)), "edge")}, hd.KINDS["estadios"][1], tmp)
+		x4 = hd.enlarge({"a": np.pad(a, ((hd.PAD, hd.PAD), (hd.PAD, hd.PAD), (0, 0)), "edge")}, hd.KINDS["stadiums"][1], tmp)
 	big = Image.fromarray(hd.fit(x4.get("a"), a, (2048, 1024), "colour")[0]).convert("RGBA")
 	s = 2 * width / 1123
 	art = f'<g transform="translate({2 * cx} {2 * cy}) scale({s} {s * SQUEEZE}) translate(-561 -255)">{vita(SCREENS[n])}</g>'
@@ -210,7 +210,7 @@ def console(a, kind):
 
 def pictures():
 	"""(texture, new picture)"""
-	for t in texturas.textures():
+	for t in textures.textures():
 		m = re.search(r"f_LOADING_i_000(\d)\.xsh/(\d+)$", t.path)
 		if m:
 			n, k = int(m[1]), int(m[2])
@@ -246,7 +246,7 @@ def board(tmp):
 	"""The scoreboard: the sheet the game puts together for each match, without its two flags, and every flag (name, picture).
 	The port joins them (gpu_hd_board). Format 0x86 in the pack: not one of the chip's"""
 	key, sheet, flags = hd.key_function(), None, {}
-	for t in texturas.textures():
+	for t in textures.textures():
 		if t.path.endswith("hudart.xsh/c_ab"):
 			sheet = hd.disc_rgba(t, True)
 		elif "hudflags.xsh/" in t.path and t.w == 64 and t.h == 64:
@@ -262,7 +262,7 @@ def board(tmp):
 	while todo:
 		part = {n: todo.pop(n) for n in list(todo)[:40]}
 		pad = {n: np.pad(hd.bleed(a), ((hd.PAD, hd.PAD), (hd.PAD, hd.PAD), (0, 0)), "edge") for n, a in part.items()}
-		colour = hd.enlarge(pad, hd.KINDS["estadios"][1], tmp)
+		colour = hd.enlarge(pad, hd.KINDS["stadiums"][1], tmp)
 		alpha = hd.enlarge({n: np.pad(np.repeat(a[:, :, 3:], 3, axis=2), ((hd.PAD, hd.PAD), (hd.PAD, hd.PAD), (0, 0)), "edge") for n, a in part.items()}, hd.MODEL_ALPHA, tmp)
 		for n, a in part.items():
 			size = (2 * a.shape[1], 2 * a.shape[0])
