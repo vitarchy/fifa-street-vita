@@ -243,7 +243,7 @@ static int shc_main(SceSize args, void *argp)
         const uint32_t t = s_shc_tail;
         ShcJob *j;
         if (t == __atomic_load_n(&s_shc_head, __ATOMIC_ACQUIRE)) {
-            if (shc_prewarm_step()) continue;      /* nothing asked for: the prewarm list */
+            if (pw_write() || shc_prewarm_step()) continue;      /* nothing asked for: the prewarm list */
             sceKernelWaitSema(s_shc_sem, 1, NULL);
             continue;
         }
@@ -386,7 +386,7 @@ static GLuint gpu_compile_or_queue(GLenum type, const char *src, int *job)
     const int vs = type == GL_VERTEX_SHADER;
     uint32_t i;
     char *cg;
-    if (!job || !s_shc_up)
+    { const GLuint have = pw_shader(type, src); if (have) { if (job) *job = 0; return have; } } if (!job || !s_shc_up)
         return gpu_compile(type, src);
     *job = 0;
 #if defined(__vita__)
@@ -397,7 +397,7 @@ static GLuint gpu_compile_or_queue(GLenum type, const char *src, int *job)
     if (!cg)
         return gpu_compile(type, src);
     if (shc_cached(cg, vs)) {            /* a file read: no compile, so no wait for the compiler thread's lock */
-        free(cg);
+        pw_cg(cg); free(cg);
         s_shc_n_cached++;
         return gpu_compile_nolock(type, src);
     }
@@ -456,7 +456,7 @@ static GLuint shc_take(GLenum type, int *job, int wait)
         const uint64_t t0 = gpu_now_us();
 #if defined(__vita__)
         s = glCreateShader(j->vs ? GL_CG_VERTEX_SHADER_EXT : GL_CG_FRAGMENT_SHADER_EXT);
-        glShaderBinary(1, &s, 0, j->bin, (GLsizei)j->binsz);
+        glShaderBinary(1, &s, 0, j->bin, (GLsizei)j->binsz); pw_cg(j->cg); pw_seen(type, j->glsl, s);
 #else
         s = 0;
 #endif

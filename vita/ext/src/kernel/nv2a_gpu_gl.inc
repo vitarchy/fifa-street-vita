@@ -268,6 +268,7 @@ static uint32_t s_at_glow;           /* (139) glow passes drawn without their al
 #if !defined(__vita__)
 static void gpu_repro_flip(void);   /* (build 146, below gpu_draw_program) */
 #endif
+static int s_opaque_now;           // fifastreet: this draw blends by its alpha, and its alpha is 1 everywhere
 static int s_glow_opaque_now;        /* (141) this draw is such a pass, drawn opaque (RECOMP_GPU_GLOW_PASS=2) */
 static uint32_t s_at_early_pass, s_at_early_fail, s_at_noscan;
 static uint32_t s_range_hits, s_range_scans, s_range_changed;      /* vertex range scan cache */
@@ -473,6 +474,7 @@ static char *gpu_glsl_to_cg_p(const char *src, int vs, int half)
                                                        "#define gl_LastColor (float4(n_in) * (1.0 / 255.0))\n"
                             : "varying out float4 gl_FragColor : COLOR;\n";
         CG_PUT(gl, strlen(gl));
+        if (!vs && strstr(src, "gl_FragCoord")) CG_PUT("varying in float4 gl_FragCoord : WPOS;\n", strlen("varying in float4 gl_FragCoord : WPOS;\n"));
     }
     /* Declarations: everything before main(), statement by statement. */
     while (p < body) {
@@ -695,7 +697,7 @@ static uint32_t s_lt_us[LT_N], s_lt_n[LT_N];
 static int s_lt_on;
 #define LT_BEGIN(t) const uint64_t t = s_lt_on ? gpu_now_us() : 0
 #define LT_END(t, k) do { if (s_lt_on) { s_lt_us[k] += (uint32_t)(gpu_now_us() - (t)); s_lt_n[k]++; } } while (0)
-static uint32_t s_hf_tex_n, s_hf_tex_kb;   /* texture uploads, never reset (the [FPS] line's counters are) */
+static uint32_t s_tw_div, s_tw_direct, s_tw_form3; static uint32_t s_hf_tex_n, s_hf_tex_kb;   /* texture uploads, never reset (the [FPS] line's counters are) */ static void pw_cg(const char *cg), pw_seen(GLenum type, const char *src, GLuint id), pw_ask(const char *name), pw_step(void); static GLuint pw_shader(GLenum type, const char *src), pw_compile(GLenum type, const char *src), pw_link(GLuint vs, GLuint fs); static int pw_write(void);   // fifastreet: at the end of the file
 #include "nv2a_shc.inc"     /* build 130: shaders compiled off the GPU thread */
 /* lock: the compile may run the Vita's compiler, which the compiler thread may be running (nv2a_shc.inc) */
 static GLuint gpu_compile_x(GLenum type, const char *src, int lock)
@@ -704,7 +706,7 @@ static GLuint gpu_compile_x(GLenum type, const char *src, int lock)
     GLuint s;
     if (lock) shc_lock();
     s = gpu_compile_body(type, src);
-    if (lock) shc_unlock();
+    if (lock) shc_unlock(); pw_seen(type, src, s);
     s_hf_sh_n++;
     s_hf_sh_us += (uint32_t)(gpu_now_us() - t0);
     return s;
@@ -1884,6 +1886,50 @@ static GpuRT *gpu_rt_alias(GpuRT *rt)
     return rt;
 }
 
+#if defined(__vita__)
+// fifastreet: the glow's three small targets came to be in the middle of play, the first time the glow showed, and each GL name asked
+// for waits for the GL thread to finish all it has: 45 ms once a match. Made when the venue's first small one is (it is still loading),
+// drawn once so the chip's side of them exists too, and handed out by size. FIFS_RT_SPARE=0: as before
+static struct { int w, h; GLuint tex, fbo; } s_spare[4] = { { 320, 240, 0, 0 }, { 320, 240, 0, 0 }, { 160, 120, 0, 0 }, { 96, 60, 0, 0 } };
+static void gpu_rt_spares(void)
+{
+    static int on = -1;
+    int i, n = 0;
+    if (on < 0) { const char *e = getenv("FIFS_RT_SPARE"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    for (i = 0; i < 4; i++) {
+        if (s_spare[i].tex) continue;
+        glGenTextures(1, &s_spare[i].tex);
+        gpu_tb_bind(GL_TEXTURE_2D, s_spare[i].tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s_spare[i].w, s_spare[i].h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &s_spare[i].fbo);
+        glq_fg_fbo_class(s_spare[i].fbo, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_spare[i].fbo);
+        s_cur_fbo = s_spare[i].fbo;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_spare[i].tex, 0);
+        gpu_scissor(0, 0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        n++;
+    }
+    if (n) fprintf(stderr, "[GPU] f%u %d small targets made ahead\n", s_gpu_frame, n);
+}
+static int gpu_rt_spare(GpuRT *rt)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (s_spare[i].tex && s_spare[i].w == rt->tw && s_spare[i].h == rt->th) {
+            rt->tex = s_spare[i].tex; rt->fbo = s_spare[i].fbo;
+            s_spare[i].tex = s_spare[i].fbo = 0;
+            return 1;
+        }
+    return 0;
+}
+#endif
+
 static GpuRT *gpu_rt_for(uint32_t va, int w, int h)
 {
     GpuRT *rt = gpu_rt_find(va);
@@ -1935,6 +1981,16 @@ static GpuRT *gpu_rt_for(uint32_t va, int w, int h)
         if (rt->th > 2048) rt->th = 2048;
         rt->cw = rt->tw; rt->ch = rt->th;
         rt->rs_gen = s_rs_gen;
+#if defined(__vita__)
+        // (while a match runs a spare is taken; a small one with no spare is the venue's first: the rest are made now)
+        if (rt->tw <= 320 && gpu_rt_spare(rt)) {
+            rt->zva = 0;
+            rt->depth = 0;
+            fprintf(stderr, "  [GPU] render target %08X %dx%d, made ahead\n", va, rt->w, rt->h);
+            return rt;
+        }
+        if (rt->tw <= 320) gpu_rt_spares();
+#endif
         glGenTextures(1, &rt->tex);
         gpu_tb_bind(GL_TEXTURE_2D, rt->tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rt->tw, rt->th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -1994,6 +2050,9 @@ static void gpu_rt_forget(void)
 		rt->va = 0xFFFFFFFFu;
 		n++;
 	}
+#if defined(__vita__)
+	gpu_rt_spares();                        // (a venue is loading: the ones the last match took)
+#endif
 	if (!n) return;
 	for (i = 0; i < s_ndepths; ) {          // and the depth buffers no target has
 		for (k = 0; k < s_nrts && !(s_rts[k].tex && s_rts[k].depth == s_depths[i].rb); k++) { }
@@ -2005,12 +2064,23 @@ static void gpu_rt_forget(void)
 	fprintf(stderr, "[GPU] a new venue: %d render targets let go\n", n);
 }
 
+static GpuRT *s_rt_force;               // fifastreet: the draw goes here, whatever the title has bound (gpu_blur_before)
 /* Bind the surface the title is drawing into, with its depth buffer. */
 static GpuRT *gpu_bind_surface_now(int want_depth)
 {
     uint32_t bpp, va;
     int w, h;
     GpuRT *rt;
+    if (s_rt_force) {
+        s_sv_alias = 0;
+        if (s_cur_fbo != s_rt_force->fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, s_rt_force->fbo);
+            s_cur_fbo = s_rt_force->fbo;
+            s_fbo_switches++;
+        }
+        rs_view(s_rt_force);
+        return s_rt_force;
+    }
     /* build 101: the same surface state as the draw before (the target changes a few times a
      * frame): its target, without the address lookups. Any target or depth buffer made, resized or
      * dropped since (s_rt_epoch), or a new render scale, and it is looked up again. */
@@ -2139,12 +2209,13 @@ typedef struct {
     uint8_t quick_ok;          // fifastreet: quick holds the hash of a quarter of the samples
     uint32_t quick;
     uint8_t hd_new;            // fifastreet: just uploaded
+    uint64_t t2;               // fifastreet: the line of text at twice its size it waits for
     uint8_t hd, hd_wait;       // fifastreet: its picture is the HD pack's; the pack is to be asked once it settles
     uint16_t hd_kb;
     uint32_t hd_req;           /* the request its picture will answer (0 = none) */
     const void *hd_ent;        // fifastreet: the pack's picture it has
 } GpuTex;
-static GpuTex s_texs[GPU_MAX_TEX];
+static GpuTex s_texs[GPU_MAX_TEX]; static int chk_tex_due(GpuTex *e, const Texture *t);
 static int s_ntexs;
 static uint32_t *s_decode;
 
@@ -2502,11 +2573,145 @@ static void gpu_text2x(const uint32_t *src, uint32_t w, uint32_t h, uint32_t *ds
     free(row);
 }
 
+/* fifastreet: the lines of text already made, and the new ones made by a thread of their own. gpu_text2x takes about 10 ms for a line
+ * of 256x32 on the console, and the title draws the same names again and again into new textures: eight at once at a gamebreaker
+ * stopped the picture for 80 to 110 ms. A line that is here goes up as it is; a new one goes up as the title drew it and changes to the large one
+ * when that is ready, some frames later. FIFS_TEXT2X_LATER=0: made while drawing, as before */
+#include <pthread.h>
+#define T2_LINES 48
+#define T2_BYTES (4u << 20)
+static struct t2_line { uint64_t key; uint32_t *px; uint32_t w, h, used; int state; } s_t2[T2_LINES]; /* state: 0 free, 1 asked, 2 being made, 3 made */
+static pthread_mutex_t s_t2_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_t2_wake = PTHREAD_COND_INITIALIZER;
+static uint32_t s_t2_bytes, s_t2_ready, s_t2_put, s_t2_made, s_t2_again;
+static uint64_t s_up_t2;             /* the line the last upload is waiting for */
+
+static void *t2_thread(void *arg)
+{
+    (void)arg;
+#if defined(__vita__)
+    /* (the fourth core, behind the bones and the sound) */
+    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_SYSTEM);
+    sceKernelChangeThreadPriority(0, 175);
+#endif
+    pthread_mutex_lock(&s_t2_lock);
+    for (;;) {
+        struct t2_line *l = NULL;
+        uint32_t *big;
+        int i;
+        for (i = 0; i < T2_LINES; i++)
+            if (s_t2[i].state == 1 && (!l || (int32_t)(s_t2[i].used - l->used) < 0)) l = &s_t2[i];
+        if (!l) { pthread_cond_wait(&s_t2_wake, &s_t2_lock); continue; }
+        l->state = 2;
+        pthread_mutex_unlock(&s_t2_lock);
+        big = (uint32_t *)malloc((size_t)l->w * l->h * 16);
+        if (big) gpu_text2x(l->px, l->w, l->h, big);
+        free(l->px);
+        pthread_mutex_lock(&s_t2_lock);
+        l->px = big;
+        s_t2_bytes -= l->w * l->h * 4;
+        if (big) { l->state = 3; s_t2_bytes += l->w * l->h * 16; s_t2_made++; s_t2_ready++; }
+        else l->state = 0;
+    }
+    return NULL;
+}
+
+static uint64_t t2_key(const Texture *t, uint32_t w, uint32_t h)
+{
+    const uint32_t *p = (const uint32_t *)XBOX_HOSTPTR(t->offset), *pal = (const uint32_t *)XBOX_HOSTPTR(t->palette);
+    uint64_t k = 14695981039346656037ull ^ ((uint64_t)w << 32 | h);
+    uint32_t i;
+    for (i = 0; i < w * h / 4; i++) k = (k ^ p[i]) * 1099511628211ull;
+    for (i = 0; i < 256; i++) k = (k ^ pal[i]) * 1099511628211ull;
+    return k ? k : 1;
+}
+
+/* 1: the large line has gone up. 0: the title's own has to go, and s_up_t2 says what it waits for, if anything */
+static int t2_upload(const Texture *t, const uint32_t *rgba, uint32_t w, uint32_t h)
+{
+    static int started;
+    const uint64_t key = t2_key(t, w, h);
+    struct t2_line *l = NULL, *room = NULL;
+    uint32_t *copy;
+    int i;
+    if (!started) {
+        pthread_t th;
+        started = pthread_create(&th, NULL, t2_thread, NULL) ? -1 : 1;
+    }
+    if (started < 0) return -1;
+    pthread_mutex_lock(&s_t2_lock);
+    for (i = 0; i < T2_LINES; i++)
+        if (s_t2[i].state && s_t2[i].key == key) { l = &s_t2[i]; break; }
+    if (l) {
+        const int made = l->state == 3;
+        l->used = s_gpu_frame;
+        pthread_mutex_unlock(&s_t2_lock);       /* (only this thread lets a made line go) */
+        s_t2_again++;
+        if (!made) { s_up_t2 = key; return 0; }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)(2 * w), (GLsizei)(2 * h), 0, GL_RGBA, GL_UNSIGNED_BYTE, l->px);
+        return 1;
+    }
+    for (;;) {      /* a free place and enough memory, letting go of the ones not used for longest */
+        struct t2_line *old = NULL;
+        for (room = NULL, i = 0; i < T2_LINES; i++) {
+            if (!s_t2[i].state) room = &s_t2[i];
+            else if (s_t2[i].state == 3 && (!old || (int32_t)(s_t2[i].used - old->used) < 0)) old = &s_t2[i];
+        }
+        if (room && s_t2_bytes + w * h * 20 <= T2_BYTES) break;
+        if (!old) { room = NULL; break; }
+        free(old->px);
+        s_t2_bytes -= old->w * old->h * 16;
+        memset(old, 0, sizeof *old);
+    }
+    if (room && (copy = (uint32_t *)malloc((size_t)w * h * 4))) {
+        memcpy(copy, rgba, (size_t)w * h * 4);
+        room->key = key; room->px = copy; room->w = w; room->h = h; room->used = s_gpu_frame; room->state = 1;
+        s_t2_bytes += w * h * 4;
+        s_up_t2 = key;
+        pthread_cond_signal(&s_t2_wake);
+    }
+    pthread_mutex_unlock(&s_t2_lock);
+    return 0;
+}
+
+/* Once a frame: the lines made since, into the textures that wait for them */
+static void t2_poll(void)
+{
+    static uint32_t seen, told;
+    int i, k, left = 2;                 /* (a large one is 1 MB to copy) */
+    if (__atomic_load_n(&s_t2_ready, __ATOMIC_ACQUIRE) == seen) return;
+    pthread_mutex_lock(&s_t2_lock);
+    {
+        const uint32_t ready = s_t2_ready;
+        for (i = 0; i < s_ntexs && left; i++) {
+            GpuTex *e = &s_texs[i];
+            if (!e->tex || !e->t2) continue;
+            for (k = 0; k < T2_LINES; k++)
+                if (s_t2[k].state == 3 && s_t2[k].key == e->t2) {
+                    const struct t2_line *l = &s_t2[k];
+                    gpu_tb_bind(GL_TEXTURE_2D, e->tex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)(2 * l->w), (GLsizei)(2 * l->h), 0, GL_RGBA, GL_UNSIGNED_BYTE, l->px);
+                    e->t2 = 0;
+                    s_t2_put++;
+                    left--;
+                    break;
+                }
+        }
+        if (left) seen = ready;         /* (else there may be more: next frame) */
+    }
+    pthread_mutex_unlock(&s_t2_lock);
+    if (s_lt_on && s_t2_made - told >= 20) {
+        told = s_t2_made;
+        fprintf(stderr, "[TEXT] %u lines made, %u wanted again, %u put in later; %u KB kept\n", s_t2_made, s_t2_again, s_t2_put, s_t2_bytes >> 10);
+    }
+}
+
 static void gpu_tex_upload_inner(const Texture *t, GLenum target, uint32_t face_off)
 {
     uint32_t w = t->width, h = t->height, x, y;
     s_up_levels = 1;
     s_up_amin = 0;
+    s_up_t2 = 0;
     s_tex_up_n++;
     s_tex_new++;
     s_tex_up_kb += gpu_tex_bytes(t) >> 10;
@@ -2707,9 +2912,21 @@ decoded:
     }
     // fifastreet: lines of text, at twice their size (FIFS_TEXT2X=0: as the title draws them)
     if (t->color == 0x0B && target == GL_TEXTURE_2D && h >= 16 && h <= 64 && w >= 4 * h && w <= 1024) {
-        static int on = -1;
+        static int on = -1, later;
         uint32_t *big;
-        if (on < 0) { const char *e = getenv("FIFS_TEXT2X"); on = !(e && e[0] == '0'); }
+        if (on < 0) {
+            const char *e = getenv("FIFS_TEXT2X"), *l = getenv("FIFS_TEXT2X_LATER");
+            on = !(e && e[0] == '0');
+            later = !(l && l[0] == '0');
+        }
+        if (on && later) {
+            const int up = t2_upload(t, s_decode, w, h);
+            if (up > 0) return;
+            if (!up) {
+                glTexImage2D(target, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, s_decode);
+                return;
+            }
+        }
         if (on && (big = (uint32_t *)malloc((size_t)w * h * 16))) {
             gpu_text2x(s_decode, w, h, big);
             glTexImage2D(target, 0, GL_RGBA, (GLsizei)(2 * w), (GLsizei)(2 * h), 0, GL_RGBA, GL_UNSIGNED_BYTE, big);
@@ -2783,6 +3000,8 @@ static int s_hd_n = -1;                 /* -1: not looked for yet; 0: no pack */
 static uint32_t s_hd_dims[1024];        /* the sizes and formats the pack has pictures for */
 static FILE *s_hd_file;
 static FILE *s_hd_now;                  /* the same file, for the pictures read at once */
+static const HdEnt *s_hd_sheet;         /* the scoreboard's buttons (gpu_hd_sheet) */
+static int s_hd_walls;                  /* the loading screens' console (gpu_hd_wall) */
 static uint32_t s_hd_now_dims[16];      /* their sizes and formats: few, so the rest are not added up at every upload */
 static const char *s_hd_dump;           /* desktop FIFS_HD_DUMP=dir: the textures a pack could replace, as <key>_<w>x<h>_f<fmt>.rgba */
 static HdJob s_hd_jobs[HD_QUEUE];
@@ -3058,7 +3277,7 @@ static int gpu_hd_warm_drop(int most)
 // What the kernel says when the title opens a stadium
 void nv2a_hd_warm(const char *name)
 {
-	if (s_warm_asked) return;
+	pw_ask(name); if (s_warm_asked) return;
 	snprintf(s_warm_ask, sizeof(s_warm_ask), "%s", name);
 	__atomic_store_n(&s_warm_asked, 1, __ATOMIC_RELEASE);
 }
@@ -3163,7 +3382,11 @@ static void gpu_hd_open(void)
 #else
     s_hd_dump = getenv("FIFS_HD_DUMP");
 #endif
-    if (!path || !path[0] || !(s_hd_file = fopen(path, "rb")))
+#if defined(__vita__)
+    /* Without the HD pack, the small one inside the game's package: our drawings of the Vita and its buttons (tools/padart.py own) */
+    if (!(s_hd_file = fopen(path, "rb"))) path = "app0:buttons.pak";
+#endif
+    if (!path || !path[0] || (!s_hd_file && !(s_hd_file = fopen(path, "rb"))))
         return;
     setvbuf(s_hd_file, NULL, _IONBF, 0);
     if (fread(head, 4, 4, s_hd_file) != 4 || memcmp(head, "FSHD", 4) || head[1] != 1 || !head[2] || head[2] > 65536
@@ -3177,6 +3400,8 @@ static void gpu_hd_open(void)
         uint32_t d = s_hd_ents[i].dims, k = (d * 2654435761u) >> 22;
         while (s_hd_dims[k] && s_hd_dims[k] != d) k = (k + 1) & 1023u;
         s_hd_dims[k] = d;
+        if (s_hd_ents[i].fmt == 0x06) { s_hd_sheet = &s_hd_ents[i]; continue; }
+        if (s_hd_ents[i].fmt == 0x07) { s_hd_walls = 1; continue; }
         if (s_hd_ents[i].flags & 2) {
             for (k = 0; k < 15 && s_hd_now_dims[k] && s_hd_now_dims[k] != d; k++) { }
             s_hd_now_dims[k] = d;
@@ -3228,6 +3453,154 @@ int gpu_hd_has(uint32_t key, uint32_t dims)
 {
     const HdEnt *n = s_hd_now && !s_dxt_broken ? gpu_hd_find(key, dims) : NULL;
     return n && (n->flags & 2);
+}
+
+/* The scoreboard's sheet with the small pack: EA's drawing cannot be in it, so the pack has only our buttons, texel by texel in the
+ * chip's order, and they are put on the sheet the title has in memory before it is uploaded. 0x00123456: the title's own texel */
+static void gpu_hd_sheet(const Texture *t)
+{
+    uint32_t *p, *d, h = 2166136261u, i;
+    if (!s_hd_sheet || !s_hd_now || t->cube || t->color != 0x06 || t->width != 512 || t->height != 512)
+        return;
+    p = (uint32_t *)XBOX_HOSTPTR(t->offset);
+    for (i = 0; i < 512u * 256u; i++)
+        h = (h ^ p[i]) * 16777619u;
+    if (h != s_hd_sheet->key || s_hd_sheet->size != 512u * 256u * 4u || !(d = (uint32_t *)gpu_hd_read(s_hd_now, s_hd_sheet)))
+        return;
+    for (i = 0; i < 512u * 256u; i++)
+        if (d[i] != 0x00123456u) p[i] = d[i];
+    free(d);
+    fprintf(stderr, "[HD] the Vita's buttons are on the scoreboard's sheet\n");
+}
+
+/* The loading screens with the small pack: the Xbox pad is painted on EA's wall, which cannot be in it. The pack has our drawing of the
+ * console and where the pad was; here the pad goes, the wall is carried in from round the hole, coarse to fine, with the grain
+ * of a piece of it, and the console is put on top, in the picture's own 256 colours (the same as tools/padart.py: fill) */
+typedef struct { int16_t x0, y0, x1, y1, gx, gy, gw, gh, frame, x, y, w, h, none; } HdWall;
+static uint32_t gpu_hd_wall_at(uint32_t x, uint32_t y)      /* 1024 x 512 in the chip's order */
+{
+    uint32_t m = 0, b;
+    for (b = 0; b < 9; b++) m |= (x >> b & 1u) << (2 * b) | (y >> b & 1u) << (2 * b + 1);
+    return m | (x >> 9 & 1u) << 18;
+}
+
+static void gpu_hd_wall(const Texture *t)
+{
+    enum { AROUND = 32, LEVELS = 8 };
+    const HdEnt *n;
+    HdWall *wall;
+    uint8_t *tex, *over, *near5;
+    uint32_t *pal, t0;
+    float *c[LEVELS + 1], *grain, *soft;
+    int w[LEVELS + 1], h[LEVELS + 1], x0, y0, x, y, k, l, last, gw, gh;
+    if (!s_hd_walls || !s_hd_now || t->cube || t->color != 0x0B || t->width != 1024 || t->height != 512 || !t->palette)
+        return;
+    t0 = gpu_hd_ms();
+    n = gpu_hd_find(gpu_hd_key(t), 0x0Bu << 24 | 1024u << 12 | 512u);
+    if (!n || n->fmt != 0x07 || !(wall = (HdWall *)gpu_hd_read(s_hd_now, n)))
+        return;
+    tex = (uint8_t *)XBOX_HOSTPTR(t->offset);
+    pal = (uint32_t *)XBOX_HOSTPTR(t->palette);
+    over = (uint8_t *)(wall + 1);
+#define WALL(x, y) pal[tex[gpu_hd_wall_at((uint32_t)(x), (uint32_t)(y))]]
+    x0 = wall->x0 - AROUND; y0 = wall->y0 - AROUND;
+    memset(c, 0, sizeof c);
+    for (l = 0; l <= LEVELS; l++) {
+        w[l] = l ? (w[l - 1] + 1) / 2 : wall->x1 - wall->x0 + 2 * AROUND;
+        h[l] = l ? (h[l - 1] + 1) / 2 : wall->y1 - wall->y0 + 2 * AROUND;
+        c[l] = (float *)calloc((size_t)w[l] * h[l] * 4, sizeof(float));
+    }
+    gw = wall->gw; gh = wall->gh;
+    grain = (float *)malloc((size_t)gw * gh * 3 * sizeof(float));
+    soft = (float *)calloc((size_t)(gw / 14 + 1) * (gh / 14 + 1) * 4, sizeof(float));
+    near5 = (uint8_t *)calloc(32768, 2);
+    for (l = 0; l <= LEVELS && c[l]; l++) { }
+    if (l <= LEVELS || !grain || !soft || !near5) goto out;
+    /* Each level: the mean of the four texels under it that are known (the fourth number: known or not) */
+    for (y = 0; y < h[0]; y++)
+        for (x = 0; x < w[0]; x++) {
+            const int tx = x + x0, ty = y + y0;
+            float *o = c[0] + 4 * (y * w[0] + x);
+            uint32_t v;
+            if (tx >= wall->x0 && tx < wall->x1 && ty >= wall->y0 && ty < wall->y1) continue;
+            /* (the frame of the picture beside it, under the right grip: it goes straight down) */
+            v = wall->frame && ty >= 90 && ty < 256 && tx >= 281 && tx < 304 ? tx < 291 ? WALL(tx, 258 + (ty & 15)) : WALL(607 - tx, ty) : WALL(tx, ty);
+            for (k = 0; k < 3; k++) o[k] = (float)(v >> (16 - 8 * k) & 255u);
+            o[3] = 1;
+        }
+    for (l = 1; l <= LEVELS; l++)
+        for (y = 0; y < h[l]; y++)
+            for (x = 0; x < w[l]; x++) {
+                float *o = c[l] + 4 * (y * w[l] + x);
+                for (k = 0; k < 4; k++) {
+                    const int sx = 2 * x + (k & 1), sy = 2 * y + (k >> 1);
+                    const float *i = c[l - 1] + 4 * (sy * w[l - 1] + sx);
+                    if (sx < w[l - 1] && sy < h[l - 1] && i[3] > 0) { o[0] += i[0]; o[1] += i[1]; o[2] += i[2]; o[3] += 1; }
+                }
+                if (o[3] > 0) { o[0] /= o[3]; o[1] /= o[3]; o[2] /= o[3]; o[3] = 1; }
+            }
+    for (last = LEVELS - 1; last >= 0; last--)
+        for (y = 0; y < h[last]; y++)
+            for (x = 0; x < w[last]; x++) {
+                float *o = c[last] + 4 * (y * w[last] + x), sum = 0;
+                if (o[3] > 0) continue;
+                for (k = 0; k < 4; k++) {
+                    int ux = (x - 1) / 2 + (k & 1), uy = (y - 1) / 2 + (k >> 1);
+                    const float fx = (x & 1) ? (k & 1 ? .25f : .75f) : (k & 1 ? .75f : .25f), fy = (y & 1) ? (k >> 1 ? .25f : .75f) : (k >> 1 ? .75f : .25f);
+                    const float *i;
+                    if (!x) ux = 0;
+                    if (!y) uy = 0;
+                    if (ux >= w[last + 1]) ux = w[last + 1] - 1;
+                    if (uy >= h[last + 1]) uy = h[last + 1] - 1;
+                    i = c[last + 1] + 4 * (uy * w[last + 1] + ux);
+                    if (i[3] <= 0) continue;
+                    o[0] += i[0] * fx * fy; o[1] += i[1] * fx * fy; o[2] += i[2] * fx * fy; sum += fx * fy;
+                }
+                if (sum > 0) { o[0] /= sum; o[1] /= sum; o[2] /= sum; o[3] = 1; }
+            }
+    /* The grain: a piece of the wall without its broad colours */
+    for (y = 0; y < gh; y++)
+        for (x = 0; x < gw; x++) {
+            const uint32_t v = WALL(wall->gx + x, wall->gy + y);
+            float *o = soft + 4 * (y / 14 * (gw / 14 + 1) + x / 14);
+            for (k = 0; k < 3; k++) { grain[3 * (y * gw + x) + k] = (float)(v >> (16 - 8 * k) & 255u); o[k] += grain[3 * (y * gw + x) + k]; }
+            o[3] += 1;
+        }
+    for (y = 0; y < gh; y++)
+        for (x = 0; x < gw; x++) {
+            const float *o = soft + 4 * (y / 14 * (gw / 14 + 1) + x / 14);
+            for (k = 0; k < 3; k++) grain[3 * (y * gw + x) + k] -= o[k] / o[3];
+        }
+    for (y = wall->y0; y < wall->y1; y++)
+        for (x = wall->frame ? 88 : wall->x0; x < (wall->frame ? 304 : wall->x1); x++) {
+            const int in = x < wall->x1, ox = x - wall->x, oy = y - wall->y;
+            const float *i = c[0] + 4 * ((y - y0) * w[0] + x - x0);
+            int gx = (x - wall->x0) % (2 * gw), gy = (y - wall->y0) % (2 * gh), v[3], best = 0, d, near;
+            const uint8_t *q = ox >= 0 && oy >= 0 && ox < wall->w && oy < wall->h ? over + 4 * (oy * wall->w + ox) : NULL;
+            if (!in && (y < 90 || y >= 256 || x < 281)) continue;
+            if (gx >= gw) gx = 2 * gw - 1 - gx;
+            if (gy >= gh) gy = 2 * gh - 1 - gy;
+            for (k = 0; k < 3; k++) {
+                float a = i[k] + (in ? grain[3 * (gy * gw + gx) + k] : 0);
+                if (q) a += ((float)q[k] - a) * (float)q[3] / 255.f;
+                v[k] = a < 0 ? 0 : a > 255 ? 255 : (int)(a + .5f);
+            }
+            near = v[0] >> 3 << 10 | v[1] >> 3 << 5 | v[2] >> 3;
+            if (!near5[32768 + near]) {
+                for (k = 0, d = 1 << 30; k < 256; k++) {
+                    const int r = (int)(pal[k] >> 16 & 255u) - v[0], g = (int)(pal[k] >> 8 & 255u) - v[1], b = (int)(pal[k] & 255u) - v[2], e = 2 * r * r + 4 * g * g + b * b;
+                    if (e < d) { d = e; best = k; }
+                }
+                near5[near] = (uint8_t)best;
+                near5[32768 + near] = 1;
+            }
+            tex[gpu_hd_wall_at((uint32_t)x, (uint32_t)y)] = near5[near];
+        }
+    fprintf(stderr, "[HD] the Vita on a loading screen: %u ms\n", (unsigned)(gpu_hd_ms() - t0));
+#undef WALL
+out:
+    for (l = 0; l <= LEVELS; l++) free(c[l]);
+    free(grain); free(soft); free(near5); free(wall);
 }
 
 /* A texture that has settled: asks for its picture if the pack has one. */
@@ -3588,6 +3961,14 @@ static int gpu_bind_tex(int st, float scale[2])
         gpu_tb_bind(GL_TEXTURE_2D, rt->tex);
         if (swz) { scale[0] = (float)t->width * rs_fx(rt); scale[1] = (float)t->height * rs_fy(rt); }
         else     { scale[0] = rs_fx(rt); scale[1] = rs_fy(rt); }
+        // fifastreet: the wide back buffer read by its own name (the glow, the blur of the replays) comes with coordinates of its whole
+        // width, 0 to 1280, not of the picture's 640: the glow and the blur came out squeezed into the left half, the rest black.
+        // FIFS_WIDEREAD=0: as before
+        if (rt->lw < rt->w && (int)t->width >= rt->w && rt == gpu_rt_find(t->offset)) {
+            static int on = -1;
+            if (on < 0) { const char *e = getenv("FIFS_WIDEREAD"); on = !(e && e[0] == '0'); }
+            if (on) scale[0] *= (float)rt->lw / (float)rt->w;
+        }
         {   // fifastreet: FIFS_RTNEAR=1 reads the frame without filtering when the title copies it to the screen; =2 says what is read
             static int near = -1;
             if (near < 0) { const char *e = getenv("FIFS_RTNEAR"); near = e ? atoi(e) : 0; }
@@ -3639,7 +4020,7 @@ static int gpu_bind_tex(int st, float scale[2])
      * same for a while is looked at every fourth frame instead (staggered),
      * and goes back to every frame as soon as it is seen to change. */
     if (e && e->checked_frame != s_gpu_frame
-        && (e->stable < 16 || e->fmt == 0x24 || ((s_gpu_frame + (uint32_t)(e - s_texs)) & 3u) == 0)) {
+        && (e->stable < 16 || e->fmt == 0x24 || chk_tex_due(e, t))) {
         // fifastreet: one that has stayed the same for long gets a quarter of the samples three times out of four
         const int quick = e->stable >= 32 && e->quick_ok && g_fifs_draw && ((s_gpu_frame >> 2) & 3u) && !(e->fmt == 0x0B && g_fifs_text_hash);
         uint32_t h = quick ? gpu_tex_hash_of(t, 4) : gpu_tex_hash(t);
@@ -3671,7 +4052,7 @@ static int gpu_bind_tex(int st, float scale[2])
                 for (f = 0; f < 6; f++)
                     gpu_tex_upload(t, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, f * stride);
             } else
-                { LT_BEGIN(t0); gpu_tex_upload(t, GL_TEXTURE_2D, 0); LT_END(t0, LT_UP); }
+                { LT_BEGIN(t0); gpu_hd_sheet(t); gpu_hd_wall(t); gpu_tex_upload(t, GL_TEXTURE_2D, 0); LT_END(t0, LT_UP); e->t2 = s_up_t2; }
             if (!t->cube && s_up_levels != e->mips) {
                 e->mips = s_up_levels;
                 e->params = 0;                 /* the min filter depends on it */
@@ -3716,7 +4097,7 @@ static int gpu_bind_tex(int st, float scale[2])
             for (f = 0; f < 6; f++)
                 gpu_tex_upload(t, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, f * stride);
         } else {
-            { LT_BEGIN(t0); gpu_tex_upload(t, GL_TEXTURE_2D, 0); LT_END(t0, LT_UP); }
+            { LT_BEGIN(t0); gpu_hd_sheet(t); gpu_hd_wall(t); gpu_tex_upload(t, GL_TEXTURE_2D, 0); LT_END(t0, LT_UP); e->t2 = s_up_t2; }
             e->mips = s_up_levels;
             e->amin = s_up_amin;
             gpu_tex_check(st, t);     /* leaves e->params at 0: filters are set below */
@@ -3814,13 +4195,13 @@ typedef struct {
     uint32_t key[48];
     int nkey;
     GLuint prog, fs;
-    int fs_job;                /* build 130: fs still compiling on the compiler thread (nv2a_shc.inc) */
+    uint32_t need; int fs_job;                /* (need: gpu_trim_fs) build 130: fs still compiling on the compiler thread (nv2a_shc.inc) */
     GpuLocs l;
 } GpuProg;
 struct GpuVsh;
 static int gpu_shc_ready(struct GpuVsh *v, GpuProg *f);
 
-static void gpu_get_locs(GLuint prog, GpuLocs *l)
+static void pw_locs(GLuint prog, GpuLocs *l); static void gpu_get_locs(GLuint prog, GpuLocs *l)
 {
     int st;
     l->u_vp = glGetUniformLocation(prog, "u_vp");
@@ -3866,7 +4247,7 @@ static const char *k_vs =
     "  v_t2 = vec4(a_t2.xy*u_tsv[2].xy, a_t2.zw); v_t3 = vec4(a_t3.xy*u_tsv[3].xy, a_t3.zw);\n"
     "}\n";
 
-typedef struct { char *p; size_t n, cap; } Sb;
+typedef struct { char *p; size_t n, cap; } Sb; static int gpu_trim_on(void); static GLuint gpu_trim_fs(Sb *b, GpuProg *p), gpu_trim_kvs(GpuProg *p), gpu_vs_for(struct GpuVsh *v, GpuProg *f); static void gpu_vsh_pick(struct GpuVsh *v, uint32_t need);   // fifastreet: at the end of the file, so that the line numbers GCC's counts go by stay as they were
 static void sb_add(Sb *b, const char *fmt, ...)
 {
     va_list ap;
@@ -3929,10 +4310,300 @@ static void sb_map_out(Sb *b, const char *x, uint32_t mapping)
 }
 
 static int s_fetch;     // fifastreet: this draw's first texture is the colour already there
+// The blend's constant colour, which the Vita's chip does not have: the shader writes it as its alpha and the factors become those of
+// the source's alpha. For a grey (or the constant's alpha), with no factor and no alpha test that needs the real one. The glow of the sunny
+// venues is ONE and the constant: vitaGL refused it and left the blend of the draw before. FIFS_KBLEND=0: as before
+static int s_kblend, s_kb_sf, s_kb_df;
+// A constant that is a colour (Brazil's 0.88 0.85 0.75) takes two draws: what is there times the constant (s_kblend 2: the shader gives the
+// constant, ZERO and the source's colour), then the draw itself added to it. gpu_draw_program goes round again for them
+static int s_kb_pass, s_kb_swap;       // (s_kb_swap: in a target of its own, gpu_glow_swap: s_kblend 4)
+static struct { GpuRT *rt; GLuint tex, fbo, depth; int tw, th; GLuint a_tex, a_fbo, a_depth; int on; } s_gs;
+static int gpu_glow_swap(GpuRT *rt);
+static void gpu_glow_under(GpuRT *rt);
+static GLenum gpu_stencil_op(uint32_t v);
+static int gpu_kb_two(void)
+{
+    static int on = -1;
+    const uint32_t c = s_gpu.blend_color, sf = s_gpu.blend_sfactor;
+    if (!s_gpu.blend_enable || s_gpu.blend_dfactor != 0x8001 || !(sf == 1 || (sf >= 0x300 && sf <= 0x303)) || s_sv_alias) return 0;
+    if ((c & 0xFF) == (c >> 8 & 0xFF) && (c & 0xFF) == (c >> 16 & 0xFF) && sf != 0x302 && sf != 0x303) return 0;   // a grey: one draw does
+    if ((s_gpu.blend_equation && s_gpu.blend_equation != 0x8006) || s_gpu.alpha_test || s_gpu.depth_mask) return 0;
+    if (s_gpu.stencil_enable && (gpu_stencil_op(s_gpu.stencil_fail) != GL_KEEP || gpu_stencil_op(s_gpu.stencil_zfail) != GL_KEEP
+                                 || gpu_stencil_op(s_gpu.stencil_zpass) != GL_KEEP)) return 0;
+    if (on < 0) { const char *e = getenv("FIFS_KBLEND"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static uint32_t s_kb_c;
+static void gpu_const_blend(void)
+{
+    static int on = -1;
+    const uint32_t sf = s_gpu.blend_sfactor, df = s_gpu.blend_dfactor, c = s_gpu.blend_color;
+    const int ks = sf - 0x8001u < 4u, kd = df - 0x8001u < 4u;
+    s_kblend = 0;
+    if (s_kb_swap) { s_kb_c = c; s_kblend = 4; return; }
+    if (s_kb_pass) {
+        s_kb_c = c;
+        s_kblend = s_kb_pass == 1 ? 2 : 3;
+        s_kb_sf = s_kb_pass == 1 ? GL_ZERO : (int)sf;
+        s_kb_df = s_kb_pass == 1 ? GL_SRC_COLOR : GL_ONE;
+        return;
+    }
+    if ((!ks && !kd) || !s_gpu.blend_enable || s_sv_alias) return;
+    if (on < 0) { const char *e = getenv("FIFS_KBLEND"); on = !(e && e[0] == '0'); }
+    if (!on || (s_gpu.alpha_test && !s_atest_skip)) return;
+    if ((ks && sf < 0x8003u) || (kd && df < 0x8003u)) {
+        if ((c & 0xFF) != (c >> 8 & 0xFF) || (c & 0xFF) != (c >> 16 & 0xFF)) return;
+        if (((ks && sf >= 0x8003u) || (kd && df >= 0x8003u)) && c >> 24 != (c & 0xFF)) return;
+        s_kb_c = c & 0xFF;
+    } else
+        s_kb_c = c >> 24;
+    if (sf == 0x302 || sf == 0x303 || sf == 0x308 || df == 0x302 || df == 0x303) return;
+    s_kb_sf = ks ? (sf & 1 ? GL_SRC_ALPHA : GL_ONE_MINUS_SRC_ALPHA) : (int)(sf ? sf : GL_ONE);
+    s_kb_df = kd ? (df & 1 ? GL_SRC_ALPHA : GL_ONE_MINUS_SRC_ALPHA) : (int)df;
+    s_kblend = 1;
+}
+// The combiners' program written with what each register can hold in view (0 or 1 for certain, inside [0,1] or [-1,1]), so the limits that
+// cannot act are left out: "texture times colour" was coming out with a dozen of them for each pixel. The same picture.
+// FIFS_LEAN=0: as before; 1: without what the vertex program says of the diffuse colour (a plain D3DCOLOR is in [0,1])
+typedef struct { float lo, hi; int pend; } LnR;       // pend: what the register holds is still to be limited to [-1,1]
+static LnR s_ln[16][2];                               // [register][0 rgb, 1 alpha]
+static uint8_t s_cur_d0u;                             // this draw's diffuse is a D3DCOLOR passed on
+static int gpu_lean(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FIFS_LEAN"); on = e && e[0] ? atoi(e) : 2; }
+    return on;
+}
+/* A sum that picks one side by the alpha's bits jumps with the last bit of a rounding: those programs stay as they were */
+static int gpu_lean_ok(const Nv2aCombiner *rc)
+{
+    uint32_t i, n = rc->control & 0xFF;
+    if (!gpu_lean()) return 0;
+    for (i = 0; i < n && i < 8; i++)
+        if ((rc->color_ocw[i] >> 14 & 1 && rc->color_ocw[i] >> 8 & 0xF) || (rc->alpha_ocw[i] >> 14 & 1 && rc->alpha_ocw[i] >> 8 & 0xF)) return 0;
+    return 1;
+}
+/* The alpha test against its limit halfway between two levels, worked out once a draw, instead of taking each pixel to 0..255 and
+ * rounding it: 4 instructions of 11 in the programs that test. FIFS_ATLIM=0: each pixel */
+static int gpu_atlim(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FIFS_ATLIM"); on = !(e && e[0] == '0'); }
+    return on;
+}
+/* "Not (a >= limit)" costs the Vita's compiler three instructions more than "a < limit": it keeps the case of a that is not a number.
+ * Where the alpha comes from textures, constants and a D3DCOLOR it cannot be; the others stay. FIFS_ATLESS=0: all stay */
+static uint32_t s_a1; static GpuProg *gpu_prog_a1(int use_rc, int cube_mask); static int gpu_atless(const Nv2aCombiner *rc)
+{
+    static int on = -1;
+    int i;
+    if (on < 0) { const char *e = getenv("FIFS_ATLESS"); on = !(e && e[0] == '0'); }
+    if (!on || !s_cur_d0u || !s_cur_d1z || (s_gpu.fog_enable && !s_gv_screen)) return 0;
+    for (i = 0; i < 4; i++) if (((rc->stage_program >> (i * 5)) & 0x1F) > 3) return 0;
+    return 1;
+}
+/* What is never under 0 only needs its top limited. FIFS_LEANMIN=0: both ends */
+static int gpu_leanmin(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FIFS_LEANMIN"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static LnR ln_r(float lo, float hi) { LnR r = { lo, hi, 0 }; return r; }
+static int ln_is(LnR r, float v) { return r.lo == v && r.hi == v; }
+static void ln_num(char *o, size_t cap, float v, int vec3) { snprintf(o, cap, vec3 ? "vec3(%.6f)" : "%.6f", v); }
+/* A combiner's input: its expression in o, its range back */
+static LnR ln_in(char *o, size_t cap, uint32_t byte, int vec3)
+{
+    const int r = byte & 0xF, al = (byte >> 4) & 1, m = (byte >> 5) & 7;
+    LnR x = s_ln[r][al];
+    char s[32], p[64];
+    const char *one = vec3 ? "vec3(1.0)" : "1.0";
+    if (vec3) snprintf(s, sizeof s, al ? "vec3(%s.a)" : "%s.rgb", k_rn[r]);
+    else snprintf(s, sizeof s, al ? "%s.a" : "%s.b", k_rn[r]);
+    if (m < 6) {                                      /* the ones that start at 0 */
+        const float hi = m == 1 && x.hi > 1.0f ? 1.0f : x.hi, lo = x.lo < 0.0f ? 0.0f : x.lo;
+        if ((x.pend || (m == 1 && x.hi > 1.0f)) && x.lo >= 0.0f && gpu_leanmin()) snprintf(p, sizeof p, vec3 ? "min(%s,vec3(1.0))" : "min(%s,1.0)", s);
+        else if (x.pend || (m == 1 && x.hi > 1.0f)) snprintf(p, sizeof p, "clamp(%s,0.0,1.0)", s);
+        else if (x.lo < 0.0f) snprintf(p, sizeof p, vec3 ? "max(%s,vec3(0.0))" : "max(%s,0.0)", s);
+        else snprintf(p, sizeof p, "%s", s);
+        x.lo = lo; x.hi = hi < 0.0f ? 0.0f : hi; x.pend = 0;
+        if (x.lo > x.hi) x.lo = x.hi;
+        if (x.lo == x.hi) ln_num(p, sizeof p, x.lo, vec3);
+        switch (m) {
+        case 0: snprintf(o, cap, "%s", p); return x;
+        case 1: snprintf(o, cap, "(%s-%s)", one, p); x = ln_r(1.0f - x.hi, 1.0f - x.lo); break;
+        case 2: snprintf(o, cap, "(2.0*%s-%s)", p, one); x = ln_r(2.0f * x.lo - 1.0f, 2.0f * x.hi - 1.0f); break;
+        case 3: snprintf(o, cap, "(-2.0*%s+%s)", p, one); x = ln_r(1.0f - 2.0f * x.hi, 1.0f - 2.0f * x.lo); break;
+        case 4: snprintf(o, cap, "(%s-0.5)", p); x = ln_r(x.lo - 0.5f, x.hi - 0.5f); break;
+        default: snprintf(o, cap, "(-%s+0.5)", p); x = ln_r(0.5f - x.hi, 0.5f - x.lo); break;
+        }
+    } else {
+        if (x.pend) snprintf(p, sizeof p, "clamp(%s,-1.0,1.0)", s);
+        else snprintf(p, sizeof p, "%s", s);
+        x.pend = 0;
+        if (m == 6) snprintf(o, cap, "(%s)", p);
+        else { snprintf(o, cap, "(-(%s))", p); x = ln_r(-x.hi, -x.lo); }
+    }
+    if (x.lo == x.hi) ln_num(o, cap, x.lo, vec3);
+    return x;
+}
+/* a*b, or their dot product */
+static LnR ln_mul(char *o, size_t cap, const char *a, LnR ra, const char *b, LnR rb, int dot, int vec3)
+{
+    float c[4]; LnR r; int i;
+    c[0] = ra.lo * rb.lo; c[1] = ra.lo * rb.hi; c[2] = ra.hi * rb.lo; c[3] = ra.hi * rb.hi;
+    if (ln_is(ra, 0.0f) || ln_is(rb, 0.0f)) { ln_num(o, cap, 0.0f, vec3); return ln_r(0.0f, 0.0f); }
+    r = ln_r(c[0], c[0]);
+    for (i = 1; i < 4; i++) { if (c[i] < r.lo) r.lo = c[i]; if (c[i] > r.hi) r.hi = c[i]; }
+    if (dot) { r.lo *= 3.0f; r.hi *= 3.0f; snprintf(o, cap, "vec3(dot(%s,%s))", a, b); }
+    else if (ln_is(ra, 1.0f)) snprintf(o, cap, "%s", b);
+    else if (ln_is(rb, 1.0f)) snprintf(o, cap, "%s", a);
+    else snprintf(o, cap, "%s*%s", a, b);
+    return r;
+}
+static LnR ln_add(char *o, size_t cap, const char *a, LnR ra, const char *b, LnR rb)
+{
+    if (ln_is(rb, 0.0f)) { snprintf(o, cap, "%s", a); return ra; }
+    else if (ln_is(ra, 0.0f)) { snprintf(o, cap, "%s", b); return rb; }
+    else snprintf(o, cap, "%s + %s", a, b);
+    return ln_r(ra.lo + rb.lo, ra.hi + rb.hi);
+}
+/* The output mapping; the limits to [-1,1] wait for whoever reads it (pend) */
+static LnR ln_out(char *o, size_t cap, const char *x, LnR r, uint32_t map, int vec3)
+{
+    if (ln_is(r, 0.0f) && map != 0x08 && map != 0x18) { ln_num(o, cap, 0.0f, vec3); return r; }
+    switch (map) {
+    case 0x08: snprintf(o, cap, "%s-0.5", x); r.lo -= 0.5f; r.hi -= 0.5f; break;
+    case 0x10: snprintf(o, cap, "(%s)*2.0", x); r.lo *= 2.0f; r.hi *= 2.0f; break;
+    case 0x18: snprintf(o, cap, "((%s)-0.5)*2.0", x); r.lo = r.lo * 2.0f - 1.0f; r.hi = r.hi * 2.0f - 1.0f; break;
+    case 0x20: snprintf(o, cap, "(%s)*4.0", x); r.lo *= 4.0f; r.hi *= 4.0f; break;
+    case 0x30: snprintf(o, cap, "(%s)*0.5", x); r.lo *= 0.5f; r.hi *= 0.5f; break;
+    default:   snprintf(o, cap, "%s", x); break;
+    }
+    r.pend = r.lo < -1.0f || r.hi > 1.0f;
+    if (r.pend) {
+        if (r.lo < -1.0f) r.lo = -1.0f; if (r.hi > 1.0f) r.hi = 1.0f;
+        if (r.lo > 1.0f) r.lo = 1.0f; if (r.hi < -1.0f) r.hi = -1.0f;
+        if (r.lo == r.hi) { ln_num(o, cap, r.lo, vec3); r.pend = 0; }
+    }
+    return r;
+}
+/* What the registers hold after the texture stages (the generator has written them) */
+static void ln_begin(const Nv2aCombiner *rc)
+{
+    int i;
+    for (i = 0; i < 16; i++) s_ln[i][0] = s_ln[i][1] = ln_r(0.0f, 0.0f);
+    s_ln[1][0] = s_ln[1][1] = s_ln[2][0] = s_ln[2][1] = s_ln[3][0] = s_ln[3][1] = ln_r(0.0f, 1.0f);
+    if (!s_gpu.fog_enable || s_gv_screen) s_ln[3][1] = ln_r(1.0f, 1.0f);
+    s_ln[4][0] = s_ln[4][1] = s_cur_d0u && gpu_lean() > 1 ? ln_r(0.0f, 1.0f) : ln_r(-1e9f, 1e9f);
+    if (s_cur_d1z) s_ln[5][1] = ln_r(1.0f, 1.0f);
+    else s_ln[5][0] = s_ln[5][1] = ln_r(-1e9f, 1e9f);
+    for (i = 0; i < 4; i++) {
+        const uint32_t mode = (rc->stage_program >> (i * 5)) & 0x1F;
+        if (mode == 0) s_ln[8 + i][1] = ln_r(1.0f, 1.0f);
+        else if (mode != 5) s_ln[8 + i][0] = s_ln[8 + i][1] = ln_r(0.0f, 1.0f);
+        if ((mode >= 1 && mode <= 3) && (s_aone >> i & 1)) s_ln[8 + i][1] = ln_r(1.0f, 1.0f);
+    }
+    s_ln[12][1] = (rc->stage_program & 0x1F) ? s_ln[8][1] : ln_r(1.0f, 1.0f);
+}
+static void ln_stage(Sb *b, uint32_t icw, uint32_t ocw, uint32_t aicw, uint32_t aocw, uint32_t flags, uint32_t s)
+{
+    const uint32_t fl = ocw >> 12, afl = aocw >> 12;
+    const uint32_t rab = (ocw >> 4) & 0xF, rcd = ocw & 0xF, rms = (ocw >> 8) & 0xF;
+    const uint32_t qab = (aocw >> 4) & 0xF, qcd = aocw & 0xF, qms = (aocw >> 8) & 0xF;
+    char in[4][112], p[2][256], sum[560], out[600];
+    LnR r[4], rp[2], o3[3], oa[3];
+    int i;
+    s_ln[1][0] = s_ln[1][1] = s_ln[2][0] = s_ln[2][1] = ln_r(0.0f, 1.0f); if (s_a1 >> s & 1) s_ln[1][1] = ln_r(1.0f, 1.0f);
+    sb_add(b, "  { R1 = u_c0[%u]; R2 = u_c1[%u];\n", (flags & 0x010) ? s : 0, (flags & 0x100) ? s : 0);
+    for (i = 0; i < 4; i++) r[i] = ln_in(in[i], sizeof in[i], icw >> (24 - 8 * i) & 0xFF, 1);
+    rp[0] = ln_mul(p[0], sizeof p[0], in[0], r[0], in[1], r[1], fl & 2, 1);
+    rp[1] = ln_mul(p[1], sizeof p[1], in[2], r[2], in[3], r[3], fl & 1, 1);
+    if (rab) { o3[0] = ln_out(out, sizeof out, p[0], rp[0], fl & 0x38, 1); sb_add(b, "    vec3 ab = %s;\n", out); }
+    if (rcd) { o3[1] = ln_out(out, sizeof out, p[1], rp[1], fl & 0x38, 1); sb_add(b, "    vec3 cd = %s;\n", out); }
+    if (rms) { const LnR t = ln_add(sum, sizeof sum, p[0], rp[0], p[1], rp[1]);
+               o3[2] = ln_out(out, sizeof out, sum, t, fl & 0x38, 1); sb_add(b, "    vec3 ms = %s;\n", out); }
+    for (i = 0; i < 4; i++) r[i] = ln_in(in[i], sizeof in[i], aicw >> (24 - 8 * i) & 0xFF, 0);
+    rp[0] = ln_mul(p[0], sizeof p[0], in[0], r[0], in[1], r[1], 0, 0);
+    rp[1] = ln_mul(p[1], sizeof p[1], in[2], r[2], in[3], r[3], 0, 0);
+    if (qab) { oa[0] = ln_out(out, sizeof out, p[0], rp[0], afl & 0x38, 0); sb_add(b, "    float aab = %s;\n", out); }
+    if (qcd) { oa[1] = ln_out(out, sizeof out, p[1], rp[1], afl & 0x38, 0); sb_add(b, "    float acd = %s;\n", out); }
+    if (qms) { const LnR t = ln_add(sum, sizeof sum, p[0], rp[0], p[1], rp[1]);
+               oa[2] = ln_out(out, sizeof out, sum, t, afl & 0x38, 0); sb_add(b, "    float ams = %s;\n", out); }
+#define LN_SET(reg, a, name, rr) do { sb_add(b, "    %s.%s = %s;\n", k_rn[reg], (a) ? "a" : "rgb", name); s_ln[reg][a] = rr; } while (0)
+    if (rab) { LN_SET(rab, 0, "ab", o3[0]); if (fl & 0x80) LN_SET(rab, 1, "ab.b", o3[0]); }
+    if (rcd) { LN_SET(rcd, 0, "cd", o3[1]); if (fl & 0x40) LN_SET(rcd, 1, "cd.b", o3[1]); }
+    if (rms) LN_SET(rms, 0, "ms", o3[2]);
+    if (qab) LN_SET(qab, 1, "aab", oa[0]);
+    if (qcd) LN_SET(qcd, 1, "acd", oa[1]);
+    if (qms) LN_SET(qms, 1, "ams", oa[2]);
+#undef LN_SET
+    sb_add(b, "    R0 = vec4(0.0); }\n");
+    s_ln[0][0] = s_ln[0][1] = ln_r(0.0f, 0.0f);
+}
+/* A register as it is (the final combiner's sum) */
+static LnR ln_raw(char *o, size_t cap, int r, int inv)
+{
+    LnR x = s_ln[r][0];
+    char s[48];
+    snprintf(s, sizeof s, x.pend ? "clamp(%s.rgb,-1.0,1.0)" : "%s.rgb", k_rn[r]);
+    x.pend = 0;
+    if (inv) { snprintf(o, cap, "(vec3(1.0)-%s)", s); x = ln_r(1.0f - x.hi, 1.0f - x.lo); }
+    else snprintf(o, cap, "%s", s);
+    if (x.lo == x.hi) ln_num(o, cap, x.lo, 1);
+    return x;
+}
+static void ln_final(Sb *b, uint32_t f0, uint32_t f1)
+{
+    const uint32_t ff = f1 & 0xFF;
+    char in[4][112], p[2][256], sum[560], ia[128];
+    LnR r[4], rp[2], t, u;
+    int i;
+    s_ln[1][0] = s_ln[1][1] = s_ln[2][0] = s_ln[2][1] = ln_r(0.0f, 1.0f);
+    sb_add(b, "  R1 = u_fc0; R2 = u_fc1;\n  { ");
+    r[0] = ln_raw(in[0], sizeof in[0], 5, ff & 0x40);
+    r[1] = ln_raw(in[1], sizeof in[1], 12, ff & 0x20);
+    t = ln_add(sum, sizeof sum, in[0], r[0], in[1], r[1]);
+    if ((ff & 0x80) && (t.lo < 0.0f || t.hi > 1.0f)) {
+        sb_add(b, "R14 = vec4(clamp(%s,0.0,1.0), 0.0);\n", sum);
+        t.lo = t.lo < 0.0f ? 0.0f : t.lo > 1.0f ? 1.0f : t.lo; t.hi = t.hi > 1.0f ? 1.0f : t.hi < 0.0f ? 0.0f : t.hi;
+    } else
+        sb_add(b, "R14 = vec4(%s, 0.0);\n", sum);
+    s_ln[14][0] = t; s_ln[14][1] = ln_r(0.0f, 0.0f);
+    for (i = 0; i < 2; i++) r[i] = ln_in(in[i], sizeof in[i], f1 >> (24 - 8 * i) & 0xFF, 1);
+    s_ln[15][0] = ln_mul(sum, sizeof sum, in[0], r[0], in[1], r[1], 0, 1); s_ln[15][1] = ln_r(0.0f, 0.0f);
+    sb_add(b, "    R15 = vec4(%s, 0.0);\n", sum);
+    for (i = 0; i < 4; i++) r[i] = ln_in(in[i], sizeof in[i], f0 >> (24 - 8 * i) & 0xFF, 1);
+    if (ln_is(r[0], 0.0f)) { snprintf(ia, sizeof ia, "vec3(1.0)"); u = ln_r(1.0f, 1.0f); }
+    else { snprintf(ia, sizeof ia, "(vec3(1.0)-%s)", in[0]); u = ln_r(1.0f - r[0].hi, 1.0f - r[0].lo); }
+    rp[0] = ln_mul(p[0], sizeof p[0], in[2], r[2], ia, u, 0, 1);              /* C*(1-A) */
+    rp[1] = ln_mul(p[1], sizeof p[1], in[1], r[1], in[0], r[0], 0, 1);        /* B*A */
+    if (ln_is(rp[0], 0.0f) && ln_is(rp[1], 0.0f)) { snprintf(sum, sizeof sum, "%s", in[3]); t = r[3]; }
+    else {
+        t = ln_add(sum, sizeof sum, p[0], rp[0], p[1], rp[1]);
+        if (!ln_is(r[3], 0.0f)) { char k[560]; snprintf(k, sizeof k, "%s", sum); snprintf(sum, sizeof sum, "%s + %.430s", in[3], k); }
+        /* a blend of two that are in [0,1] by a third that is too stays there */
+        if (r[0].lo >= 0.0f && r[0].hi <= 1.0f && r[1].lo >= 0.0f && r[1].hi <= 1.0f && r[2].lo >= 0.0f && r[2].hi <= 1.0f) t = ln_r(0.0f, 1.0f);
+        t.lo += r[3].lo; t.hi += r[3].hi;
+    }
+    r[0] = ln_in(in[0], sizeof in[0], f1 >> 8 & 0xFF, 0);
+    sb_add(b, "    R12 = vec4(%s, %s); }\n", sum, in[0]);
+    s_ln[12][0] = t; s_ln[12][1] = r[0];
+}
+static void ln_end(Sb *b)
+{
+    const LnR c = s_ln[12][0], a = s_ln[12][1];
+    const int cc = c.pend || c.lo < 0.0f || c.hi > 1.0f, ca = a.pend || a.lo < 0.0f || a.hi > 1.0f;
+    if (cc && ca) sb_add(b, "  vec4 o = clamp(R12, 0.0, 1.0);\n");
+    else if (cc) sb_add(b, "  vec4 o = vec4(clamp(R12.rgb, 0.0, 1.0), R12.a);\n");
+    else if (ca) sb_add(b, "  vec4 o = vec4(R12.rgb, clamp(R12.a, 0.0, 1.0));\n");
+    else sb_add(b, "  vec4 o = R12;\n");
+}
 static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
 {
     uint32_t key[48];
-    int nk = 0, i, st;
+    int nk = 0, i, st, lean = 0;
     const Nv2aCombiner *rc = &s_gpu.rc;
     GpuProg *p;
     Sb b = {0};
@@ -3944,13 +4615,15 @@ static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
     direct = (s_tdirect && s_cur_tw != 0xFF) ? (~(uint32_t)s_cur_tw & 0xFu) & ~(uint32_t)cube_mask : 0u;
     key[nk++] = (uint32_t)use_rc | (uint32_t)cube_mask << 4 | (uint32_t)s_gv_screen << 8 | direct << 12
               | (uint32_t)s_tsv << 16 | (uint32_t)s_aone << 20 | (uint32_t)s_cur_d1z << 24
-              | (uint32_t)(!s_gpu.fog_enable || s_gv_screen) << 25 | (uint32_t)s_fetch << 26;
+              | (uint32_t)(!s_gpu.fog_enable || s_gv_screen) << 25 | (uint32_t)s_fetch << 26 | (uint32_t)(s_kblend == 3 ? 0 : s_kblend) << 27;
+    if (s_kblend == 4) key[nk++] = (uint32_t)s_gs.tw << 16 | (uint32_t)s_gs.th;
+    if (gpu_lean() && s_cur_d0u) key[0] |= 1u << 30; if (s_a1) key[0] |= 1u << 31;
     key[nk++] = ((s_gpu.alpha_test && !s_atest_skip) ? (0x100u | (s_gpu.alpha_func & 0xFF)) : 0)
               | ((s_expt_mode == 2 || s_expt_mode == 3) ? (uint32_t)s_expt_mode << 12 : 0u);
     if (use_rc) {
         uint32_t n = rc->control & 0xFF;
         if (n > 8) n = 8;
-        key[nk++] = rc->control;
+        if (s_a1) key[nk++] = s_a1; key[nk++] = rc->control;
         key[nk++] = rc->stage_program;
         key[nk++] = s_gpu.clip_plane_mode;
         key[nk++] = rc->final0;
@@ -4093,10 +4766,13 @@ static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
             }
         }
         sb_add(&b, "  R12.a = %s;\n", (rc->stage_program & 0x1F) ? "R8.a" : "1.0");
+        lean = gpu_lean_ok(rc);
+        if (lean) ln_begin(rc);
         for (s = 0; s < n; s++) {
             uint32_t icw = rc->color_icw[s], ocw = rc->color_ocw[s];
             uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
             uint32_t fl = ocw >> 12, afl = aocw >> 12;
+            if (lean) { ln_stage(&b, icw, ocw, aicw, aocw, flags, s); continue; }
             sb_add(&b, "  { R1 = u_c0[%u]; R2 = u_c1[%u];\n",
                    (flags & 0x010) ? s : 0, (flags & 0x100) ? s : 0);
             if (flags & 1)
@@ -4139,7 +4815,8 @@ static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
             if ((aocw >> 8) & 0xF) sb_add(&b, "    %s.a = ams;\n", k_rn[(aocw >> 8) & 0xF]);
             sb_add(&b, "    R0 = vec4(0.0); }\n");
         }
-        if (rc->final0 || rc->final1) {
+        if (lean && (rc->final0 || rc->final1)) ln_final(&b, rc->final0, rc->final1);
+        else if (rc->final0 || rc->final1) {
             uint32_t f0 = rc->final0, f1 = rc->final1, ff = f1 & 0xFF;
             sb_add(&b, "  R1 = u_fc0; R2 = u_fc1;\n");
             sb_add(&b, "  { vec3 fa = %s; vec3 fb = %s; R14 = vec4(%s, 0.0);\n",
@@ -4156,7 +4833,8 @@ static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
             sb_add(&b, ";\n    float G="); sb_alpha(&b, f1 >> 8);
             sb_add(&b, ";\n    R12 = vec4(D + C*(vec3(1.0)-A) + B*A, G); }\n");
         }
-        sb_add(&b, "  vec4 o = clamp(R12, 0.0, 1.0);\n");
+        if (lean) ln_end(&b);
+        else sb_add(&b, "  vec4 o = clamp(R12, 0.0, 1.0);\n");
     }
     if (s_dbg_period > 0) {
         if ((cube_mask & 1) || !s_gpu.texs[0].valid)
@@ -4187,18 +4865,30 @@ static GpuProg *gpu_prog_for(int use_rc, int cube_mask)
         uint32_t f = s_gpu.alpha_func & 7;
         if (f == 0)
             sb_add(&b, "  discard;\n");
+        else if (lean && gpu_atlim() && f != 2 && f != 5 && f != 7 && gpu_atless(rc))
+            sb_add(&b, "  float lim = (u_aref %s 0.5) * (1.0/255.0);\n  if (o.a %s lim) discard;\n", f == 3 || f == 4 ? "+" : "-", f & 1 ? ">=" : "<");
+        else if (gpu_lean() && gpu_atlim() && f != 2 && f != 5 && f != 7)
+            sb_add(&b, "  float lim = (u_aref %s 0.5) * (1.0/255.0);\n  if (!(o.a %s lim)) discard;\n", f == 3 || f == 4 ? "+" : "-", f & 1 ? "<" : ">=");
+        else if (gpu_lean() && f != 2 && f != 5 && f != 7)    /* floor(x) < n is x < n, floor(x) > n is x >= n + 1 */
+            sb_add(&b, "  if (!(ffloat(o.a*255.0+0.5) %s u_aref%s)) discard;\n", f & 1 ? "<" : ">=", f == 3 || f == 4 ? " + 1.0" : "");
         else if (f != 7)
             sb_add(&b, "  if (!(floor(o.a*255.0+0.5) %s u_aref)) discard;\n", ops[f]);
     }
     if (s_dbg_period > 0)
         sb_add(&b, "  }\n");
+    if (s_kblend == 1)
+        sb_add(&b, "  o.a = u_aref;\n");
+    if (s_kblend == 2)
+        sb_add(&b, "  o = u_fogc;\n");
+    if (s_kblend == 4)
+        sb_add(&b, "  o = clamp(o, 0.0, 1.0) + texture2D(u_s3, gl_FragCoord.xy * fvec2(%.9f, %.9f)) * u_c0[7];\n", 1.0 / s_gs.tw, 1.0 / s_gs.th);
     sb_add(&b, "  gl_FragColor = o;\n}\n");
 
     p = &s_progs[s_nprogs++];
     memset(p, 0, sizeof *p);
     memcpy(p->key, key, (size_t)nk * 4);
     p->nkey = nk;
-    p->fs = gpu_compile_or_queue(GL_FRAGMENT_SHADER, b.p, &p->fs_job);
+    p->fs = gpu_trim_fs(&b, p);
     p->prog = 0;               /* the screen-space pairing is linked on first use */
     free(b.p);
     if (s_nprogs % 16 == 1)
@@ -4238,6 +4928,7 @@ static void gpu_tri(const Nv2aVshOutput *a, const Nv2aVshOutput *b, const Nv2aVs
 /* Everything a draw needs apart from its vertices and vertex shader: the
  * surface, the textures, the fragment program and the fixed-function state. */
 static int gpu_atest_never_fails(int use_rc);
+static int gpu_blend_is_opaque(int use_rc);
 
 /* Stencil ops for a shadow-volume draw (s_sv_alias): what the blend would
  * have done to the blue byte, per face. [0] front faces, [1] back faces --
@@ -4354,6 +5045,156 @@ static inline uint32_t gpu_alpha_ref(void)
     return ref;
 }
 
+// fifastreet: the glow (Brazil, Cameroon, Amsterdam, Westway) leaves the back buffer for three small targets and comes back to add
+// itself and the score. What comes after needs nothing of the scene's depth and stencil, so they are cleared then: vitaGL (gxm.c,
+// dah2_ds_modes) neither loads them there nor, once it has seen it, stores them before: 5 MB each way. FIFS_GLOWDS=0: as before
+static uint32_t s_st_bits;              // the stencil bits this frame's draws into the back buffer may have set
+static uint32_t s_n_glowds;
+static void gpu_glow_ds(GpuRT *rt)
+{
+    static int on = -1;
+    const uint32_t df = s_gpu.blend_dfactor;
+    if (rt->w < 1024 || !s_gpu.blend_enable || (df != 0x8001 && df != GL_ONE) || !s_gpu.zeta_offset || s_sv_alias
+        || (s_gpu.depth_test && s_gpu.depth_func != 0x207) || s_gpu.depth_mask || s_gpu.alpha_test || !s_gpu.texs[0].valid)
+        return;
+    if (s_gpu.stencil_enable && (s_st_bits & s_gpu.stencil_fmask)) return;
+    {   // the picture it adds: one of the small targets
+        const GpuRT *from = gpu_rt_find(s_gpu.texs[0].offset);
+        if (!from || from->w > 320 || from->last_frame != s_gpu_frame) return;
+    }
+    if (on < 0) { const char *e = getenv("FIFS_GLOWDS"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    s_kb_swap = gpu_glow_swap(rt);
+    gpu_scissor(0, 0, 0, 0, 0);
+    glDepthMask(GL_TRUE);
+    glClearDepthf(1.0f);
+    glStencilMask(0xFF);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    s_gls.dm = s_gls.swm = -1;
+    if (s_kb_swap) gpu_glow_under(rt);
+    rs_view(rt);
+    if (!s_n_glowds++) fprintf(stderr, "[GPU] f%u the glow's second half of the scene starts without the depth\n", s_gpu_frame);
+}
+
+// fifastreet: that second half drawn into another texture of the same size, with one sample: its first draw covers all of it and works
+// out "itself + constant x scene" in the shader, the scene read as a texture, so nothing is loaded. From there on that texture is the back
+// buffer for whoever reads it, until the next full clear (gpu_clear). FIFS_GLOWSWAP=0: the scene goes on in its own; =2: with the
+// samples of the rest
+#if defined(__vita__)
+extern void *vgl_one_sample_fb;         // (vitaGL's gxm.c)
+#endif
+static int transform_vertex(uint32_t index, Nv2aVshOutput *out);
+
+static int gpu_glow_covers(const GpuRT *rt)
+{
+    Nv2aVshOutput o;
+    int k, seen = 0;
+    if (s_gpu.idx_count != 4 || s_gpu.clip_x || s_gpu.clip_y || (int)s_gpu.clip_w < rt->lw || (int)s_gpu.clip_h < rt->h) return 0;
+    for (k = 0; k < 4; k++) {
+        if (!transform_vertex(s_idxp[k], &o)) return 0;
+        const int l = o.pos[0] <= 1.0f, r = o.pos[0] >= (float)rt->lw - 1.0f, u = o.pos[1] <= 1.0f, d = o.pos[1] >= (float)rt->h - 1.0f;
+        if (l + r != 1 || u + d != 1) {
+            static int told;
+            if (told++ < 4) fprintf(stderr, "[GPU] f%u the glow's corner %d at %.3f %.3f: the scene goes on in its own target\n", s_gpu_frame, k, o.pos[0], o.pos[1]);
+            return 0;
+        }
+        seen |= 1 << (r | d << 1);
+    }
+    return seen == 15;
+}
+
+static void gpu_glow_unswap(GpuRT *rt)
+{
+    if (!s_gs.on || s_gs.rt != rt) return;
+    s_gs.on = 0;
+    if (rt->fbo != s_gs.fbo) { s_gs.tex = s_gs.fbo = 0; return; }        // (made again at another size meanwhile)
+    if (rt->depth != s_gs.a_depth) { rt->zva = 0; s_rt_epoch++; }
+    s_gs.depth = rt->depth;
+    rt->tex = s_gs.a_tex; rt->fbo = s_gs.a_fbo; rt->depth = s_gs.a_depth;
+}
+
+// The title's quad ends at 639.56 of 640: the last column keeps the scene as it was. A copy goes under it (both opaque: the chip shades
+// only what shows)
+static void gpu_glow_under(GpuRT *rt)
+{
+    static const float q[16] = { -1, -1, 0, 0,   1, -1, 1, 0,   -1, 1, 0, 1,   1, 1, 1, 1 };
+    static GLuint prog;
+    static GLint loc;
+    static int tw, th;
+    int a;
+    if (!prog || tw != rt->tw || th != rt->th) {
+        char fs[256];
+        tw = rt->tw; th = rt->th;
+        snprintf(fs, sizeof fs, "uniform sampler2D u_tex;\nvoid main() { gl_FragColor = texture2D(u_tex, gl_FragCoord.xy * vec2(%.9f, %.9f)); }\n", 1.0 / tw, 1.0 / th);
+        prog = gpu_link(gpu_compile(GL_VERTEX_SHADER, k_present_vs), gpu_compile(GL_FRAGMENT_SHADER, fs));
+        if (!prog) fprintf(stderr, "[GPU] the copy under the glow does not compile\n");
+        loc = prog ? glGetUniformLocation(prog, "u_tex") : -1;
+    }
+    if (!prog) return;
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gpu_use_program(prog);
+    gpu_tb_active(0);
+    gpu_tb_bind(GL_TEXTURE_2D, s_gs.a_tex);
+    glUniform1i(loc, 0);
+    for (a = 1; a < 8; a++) glDisableVertexAttribArray(a);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, q);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gpu_state_forget();
+}
+
+static int gpu_glow_swap(GpuRT *rt)
+{
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("FIFS_GLOWSWAP"); mode = e ? atoi(e) : 0; }
+    if (!mode || s_gs.on || s_gpu.blend_dfactor != 0x8001 || s_gpu.blend_sfactor != 1 || !s_gpu.rc_seen
+        || (s_gpu.rc.control & 0xFF) > 7 || (s_gpu.rc.stage_program >> 15 & 0x1F) || (s_gpu.blend_equation && s_gpu.blend_equation != 0x8006)
+        || s_gpu.color_mask != 0x01010101u || s_gpu.cull_enable || rt->cw != rt->tw || rt->ch != rt->th
+        || (s_gpu.stencil_enable && (s_gpu.stencil_func != 0x205 || !(s_gpu.stencil_ref & s_gpu.stencil_fmask & 0xFF)))
+        || !gpu_glow_covers(rt))
+        return 0;
+    if (s_gs.fbo && (s_gs.rt != rt || s_gs.tw != rt->tw || s_gs.th != rt->th)) {
+        glDeleteFramebuffers(1, &s_gs.fbo);
+        glDeleteTextures(1, &s_gs.tex);
+        gpu_tb_forget();
+        s_gs.fbo = s_gs.tex = 0;
+    }
+    s_gs.a_tex = rt->tex; s_gs.a_fbo = rt->fbo; s_gs.a_depth = rt->depth;
+    if (!s_gs.fbo) {
+        s_gs.rt = rt; s_gs.tw = rt->tw; s_gs.th = rt->th; s_gs.depth = 0;
+        glGenTextures(1, &s_gs.tex);
+        gpu_tb_bind(GL_TEXTURE_2D, s_gs.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rt->tw, rt->th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &s_gs.fbo);
+#if defined(__vita__)
+        if (mode != 2) vgl_one_sample_fb = (void *)(uintptr_t)s_gs.fbo;
+#endif
+        glq_fg_fbo_class(s_gs.fbo, 1);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_gs.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_gs.tex, 0);
+        fprintf(stderr, "[GPU] f%u the glow's second half in a texture of its own, %dx%d\n", s_gpu_frame, rt->tw, rt->th);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, s_gs.fbo);
+    s_cur_fbo = s_gs.fbo;
+    if (s_gs.depth != rt->depth) {
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rt->depth);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt->depth);
+        s_gs.depth = rt->depth;
+    }
+    rt->tex = s_gs.tex; rt->fbo = s_gs.fbo;
+    s_gs.on = 1;
+    return 1;
+}
+
 static GpuRT *gpu_prepare(GpuProg **pp, float ts[4][4])
 {
     GpuRT *rt;
@@ -4378,10 +5219,74 @@ static GpuRT *gpu_prepare(GpuProg **pp, float ts[4][4])
         }
     }
 #endif
+    const uint32_t switches = s_fbo_switches;
     rt = gpu_bind_surface(1);
     GPU_T_ADD(tp, s_t_surf);
     GPU_PH(GPU_PH_TEX);
     if (!rt) return NULL;
+    s_kb_swap = 0;
+    if (switches != s_fbo_switches && !s_rt_force) gpu_glow_ds(rt);
+#if defined(__vita__)
+    static uint32_t s_quad_frame = 0xFFFFFFFFu;     // (FIFS_PASSLOG: this frame's copies in full)
+    if (s_quad_frame == s_gpu_frame && s_gpu.idx_count <= 6 && s_gpu.texs[0].valid && gpu_rt_find(s_gpu.texs[0].offset)) {   // a copy of a target: its corners
+        int k;
+        for (k = 0; k < 16; k++) {
+            const VertexAttr *v = &s_gpu.attr[k];
+            int c;
+            if (!v->size) continue;
+            fprintf(stderr, "[QATTR] f%u %d: type %u size %u stride %u at %08X shade %X inline %d prim %u |", s_gpu_frame, k, v->type, v->size, v->stride, v->offset, s_gpu.shade_mode, s_gpu.inline_active, s_gpu.prim);
+            for (c = 0; c < (int)s_gpu.idx_count; c++) {
+                const uint32_t at = v->offset + s_idxp[c] * v->stride;
+                const uint32_t *w = s_gpu.inline_active ? &s_gpu.inline_buf[at / 4] : (const uint32_t *)XBOX_HOSTPTR(at);
+                fprintf(stderr, " [%u] %08X %08X", s_idxp[c], w[0], v->type == 2 && v->size > 1 ? w[1] : 0);
+            }
+            fputc('\n', stderr);
+        }
+        fprintf(stderr, "[QUAD] f%u -> %08X tex %08X size %ux%u blendcolor %08X clip %u,%u %ux%u |", s_gpu_frame, rt->va, s_gpu.texs[0].offset, s_gpu.texs[0].width, s_gpu.texs[0].height,
+                s_gpu.blend_color, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h);
+        for (k = 0; k < (int)s_gpu.idx_count; k++) {
+            Nv2aVshOutput o;
+            if (transform_vertex(s_idxp[k], &o)) fprintf(stderr, " %.2f,%.2f uv %.3f,%.3f col %.3f %.3f %.3f %.3f;", o.pos[0], o.pos[1], o.tex[0][0], o.tex[0][1], o.d0[0], o.d0[1], o.d0[2], o.d0[3]);
+        }
+        fprintf(stderr, " combiners %X color %08X>%08X alpha %08X>%08X final %08X %08X c0 %08X c1 %08X\n", s_gpu.rc.control, s_gpu.rc.color_icw[0], s_gpu.rc.color_ocw[0], s_gpu.rc.alpha_icw[0], s_gpu.rc.alpha_ocw[0],
+                s_gpu.rc.final0, s_gpu.rc.final1, s_gpu.rc.factor0[0], s_gpu.rc.factor1[0]);
+    }
+    {   // FIFS_PASSLOG=<n>: every n frames, what each pass of one frame starts with
+        static int every = -1;
+        static uint32_t draws;
+        if (every < 0) { const char *e = getenv("FIFS_PASSLOG"); every = e ? atoi(e) : 0; }
+        if (every > 0) {
+            if (s_gpu_frame % (uint32_t)every == 0 && (switches != s_fbo_switches || s_gpu_draws - draws > 100000u)) {
+                fprintf(stderr, "[PASS] f%u draw %u -> %08X %dx%d | blend %u %X/%X depth %u write %u stencil %u alpha %u | stages %05X |", s_gpu_frame, s_gpu_draws, rt->va, rt->w, rt->h,
+                        s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor, s_gpu.depth_test, s_gpu.depth_mask, s_gpu.stencil_enable, s_gpu.alpha_test, s_gpu.rc.stage_program);
+                for (st = 0; st < 4; st++)
+                    if (s_gpu.texs[st].valid) {
+                        const GpuRT *of = gpu_rt_find(s_gpu.texs[st].offset);
+                        fprintf(stderr, " %d:%08X%s", st, s_gpu.texs[st].offset, of ? " (target)" : "");
+                    }
+                fputc('\n', stderr);
+            }
+            draws = s_gpu_draws;
+            // and, in any frame, each time a small target is read by a draw of the back buffer after two seconds without
+            for (st = 0; st < 4; st++) {
+                static struct { uint32_t va, frame; } seen[8];
+                const GpuRT *of = s_gpu.texs[st].valid && ((s_gpu.rc.stage_program >> (st * 5)) & 0x1F) ? gpu_rt_find(s_gpu.texs[st].offset) : NULL;
+                int k = 0;
+                if (!of || of->w >= 512) continue;
+                while (k < 7 && seen[k].va && seen[k].va != of->va) k++;
+                if (s_gpu_frame - seen[k].frame > 120)
+                    fprintf(stderr, "[PASSREAD] f%u draw %u of %08X reads %08X (drawn in f%u) | blend %u %X/%X stages %05X stage %d, last read f%u\n", s_gpu_frame, s_gpu_draws, rt->va,
+                            of->va, of->last_frame, s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor, s_gpu.rc.stage_program, st, seen[k].frame);
+                {   // the one that reads what the frame before left (the blur of a replay): that frame's draws in full, twice
+                    static int told;
+                    if (of->last_frame != s_gpu_frame && s_gpu_frame - seen[k].frame > 60 && told < 2) { told++; s_quad_frame = s_gpu_frame + 1; }
+                }
+                seen[k].va = of->va;
+                seen[k].frame = s_gpu_frame;
+            }
+        }
+    }
+#endif
 #if defined(__vita__)
     {   // fifastreet: the only draw into the front buffer is the copy of the wide back buffer (the Xbox's supersampling
         // filtered down). Both are stored at the screen's size here, so the copy is skipped and the back buffer stands
@@ -4522,13 +5427,16 @@ static GpuRT *gpu_prepare(GpuProg **pp, float ts[4][4])
     GPU_T_NOW(tp);
     GPU_PH(GPU_PH_ATEST);
     s_glow_opaque_now = 0;
-    s_atest_skip = gpu_atest_never_fails(use_rc);
+    s_opaque_now = gpu_blend_is_opaque(use_rc);
+    s_atest_skip = s_opaque_now || gpu_atest_never_fails(use_rc);
     GPU_T_ADD(tp, s_t_atest);
     GPU_PH(GPU_PH_PROGF);
     s_aone = 0;
     for (st = 0; st < 4; st++)
         if (ts[st][2] == 1.0f && !((cube_mask >> st) & 1)) s_aone |= (uint8_t)(1u << st);
-    *pp = gpu_prog_for(use_rc, cube_mask);
+    gpu_const_blend();
+    if (s_kblend == 4) { gpu_tb_active(3); gpu_tb_bind(GL_TEXTURE_2D, s_gs.a_tex); }
+    *pp = gpu_prog_a1(use_rc, cube_mask);
     GPU_T_ADD(tp, s_t_progf);
     GPU_PH(GPU_PH_FF);
 
@@ -4561,8 +5469,9 @@ static GpuRT *gpu_prepare(GpuProg **pp, float ts[4][4])
         }
         if (s_gls.beq != GL_FUNC_ADD) { glBlendEquation(GL_FUNC_ADD); s_gls.beq = GL_FUNC_ADD; }
     } else
-    if (s_gpu.blend_enable && !s_sv_alias && !s_glow_opaque_now) {
+    if (s_gpu.blend_enable && !s_sv_alias && !s_glow_opaque_now && !s_opaque_now && s_kblend != 4) {
         int sf = (int)(s_gpu.blend_sfactor ? s_gpu.blend_sfactor : GL_ONE), df = (int)s_gpu.blend_dfactor;
+        if (s_kblend) { sf = s_kb_sf; df = s_kb_df; }
 #if !defined(__vita__)
         {   /* desktop RECOMP_BLENDSTAT=1: which blend factor pairs (and equations, colours) the title draws with */
             static int on = -1, n;
@@ -4680,6 +5589,8 @@ static GpuRT *gpu_prepare(GpuProg **pp, float ts[4][4])
                 sf = gpu_stencil_op(s_gpu.stencil_fail);
                 zf = gpu_stencil_op(s_gpu.stencil_zfail);
                 zp = gpu_stencil_op(s_gpu.stencil_zpass);
+                if ((sf && sf != GL_KEEP) || (zf && zf != GL_KEEP) || (zp && zp != GL_KEEP))
+                    s_st_bits |= (sf | zf | zp) & ~(GL_KEEP | GL_REPLACE) ? (uint32_t)wm : (uint32_t)(wm & ref);
             }
             {   /* Build 110: a depth offset for the shadow volumes. The title draws them with the depth test
                  * GREATER (counted where they lie behind the scene), from the caster's own triangles: the
@@ -4791,8 +5702,10 @@ static void gpu_set_uniforms(GpuLocs *l, const GpuRT *rt, float ts[4][4])
         uint32_t raw[40];
         memcpy(raw, s_gpu.rc.factor0, 32);
         memcpy(raw + 8, s_gpu.rc.factor1, 32);
+        if (s_kblend == 4) raw[7] = s_kb_c;
         raw[16] = s_gpu.rc.final_c0; raw[17] = s_gpu.rc.final_c1;
-        raw[18] = s_gpu.fog_color; raw[19] = gpu_alpha_ref() | zf << 8;
+        raw[18] = s_kblend == 2 ? s_kb_c : s_gpu.fog_color;
+        raw[19] = (s_kblend == 1 ? s_kb_c | 0x80000000u : s_kblend == 2 ? 0x40000000u : gpu_alpha_ref()) | zf << 8;
         raw[20] = s_gpu.fog_enable;
         memcpy(raw + 21, s_gpu.fog_param, 8);
         raw[23] = (uint32_t)rt->lw | (uint32_t)rt->h << 16;
@@ -4807,11 +5720,13 @@ static void gpu_set_uniforms(GpuLocs *l, const GpuRT *rt, float ts[4][4])
         nv2a_rc_unpack(s_gpu.rc.factor0[st], u[1 + st]);
         nv2a_rc_unpack(s_gpu.rc.factor1[st], u[9 + st]);
     }
+    if (s_kblend == 4) nv2a_rc_unpack(s_kb_c, u[8]);
     nv2a_rc_unpack(s_gpu.rc.final_c0, u[17]);
     nv2a_rc_unpack(s_gpu.rc.final_c1, u[18]);
     nv2a_rc_unpack(s_gpu.fog_color, u[19]);
     { float r = u[19][2]; u[19][2] = u[19][0]; u[19][0] = r; }
-    u[20][0] = (float)gpu_alpha_ref(); u[20][1] = u[20][2] = u[20][3] = 0.0f;
+    if (s_kblend == 2) nv2a_rc_unpack(s_kb_c, u[19]);
+    u[20][0] = s_kblend == 1 ? (float)s_kb_c / 255.0f : (float)gpu_alpha_ref(); u[20][1] = u[20][2] = u[20][3] = 0.0f;
     memcpy(u[21], ts, sizeof(float) * 16);
     u[25][0] = s_gpu.fog_enable ? 1.0f : 0.0f; u[25][1] = s_gpu.fog_param[0];
     u[25][2] = s_gpu.fog_param[1]; u[25][3] = 0.0f;
@@ -4902,10 +5817,10 @@ static void gpu_flush_inner(void)
     gpu_repro_draw(NULL, rt);
 #endif
     if (!p->prog) {
-        static GLuint kvs;     /* build 130: one shader for every pairing (was compiled again for each) */
-        if (!kvs) kvs = gpu_compile(GL_VERTEX_SHADER, k_vs);
-        p->prog = gpu_link(kvs, p->fs);
-        gpu_get_locs(p->prog, &p->l);
+        GLuint kvs;            /* build 130: one shader for every pairing (was compiled again for each); fifastreet: with what it reads */
+        kvs = gpu_trim_kvs(p);
+        p->prog = pw_link(kvs, p->fs);
+        pw_locs(p->prog, &p->l);
     }
     gpu_use_program(p->prog);
     gpu_set_uniforms(&p->l, rt, ts);
@@ -4999,6 +5914,7 @@ static void gpu_clear_due(GpuRT *rt)
     if (rt->va != s_cl_due.va) return;            // (the slot went to another surface)
     s_cur_fbo = rt->fbo;
     nv2a_rc_unpack(s_cl_due.color, c);
+    if (param & 2) s_st_bits = zs & 0xFF;
     gpu_scissor(0, 0, 0, 0, 0);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(c[0], c[1], c[2], c[3]);
@@ -5048,6 +5964,7 @@ static void gpu_clear(uint32_t param)
             GpuRT *t = gpu_rt_find(va);
             if (t && t->tex && t->fbo && t->w >= 1024 && rs_screen(t->w) && (int)s_gpu.clip_w >= t->lw && (int)s_gpu.clip_h >= t->h
                 && t->zva == dma_resolve(s_gpu.zeta_offset) && t->zva != va) {
+                if ((param & 3) == 3) gpu_glow_unswap(t);
                 s_cl_due.rt = t; s_cl_due.va = va; s_cl_due.param = param;
                 s_cl_due.color = s_gpu.clear_color; s_cl_due.zs = s_gpu.zstencil_clear; s_cl_due.zf = zf;
                 if (s_plog) fprintf(stderr, "[PASS] f%u clear %02X rt %08X waits\n", s_gpu_frame, param, va);
@@ -5084,6 +6001,7 @@ static void gpu_clear(uint32_t param)
     if ((param & 2) && s_gpu.zeta_offset) {
         glStencilMask(0xFF);
         glClearStencil((GLint)(s_gpu.zstencil_clear & 0xFF));
+        s_st_bits |= s_gpu.zstencil_clear & 0xFF;
         bits |= GL_STENCIL_BUFFER_BIT;
     }
     if (s_plog)
@@ -5194,10 +6112,14 @@ static int gpu_flip(uint32_t fb_va)
     return r;
 }
 
+static void gpu_blur_end(void);
 static int gpu_flip_inner(uint32_t fb_va)
 {
     GpuRT *rt;
     gpu_flush();
+#if defined(__vita__)
+    gpu_blur_end();
+#endif
 #if !defined(__vita__)
     {   /* RECOMP_FLIPLOG=a-b: when each flip of frames a..b happened, with
          * its draw count (debug: frames that arrive in bursts) */
@@ -5223,7 +6145,7 @@ static int gpu_flip_inner(uint32_t fb_va)
     chk_frame();
 #endif
     { LT_BEGIN(t0); gpu_hd_poll(); LT_END(t0, LT_PUT); }      // fifastreet
-    gpu_tex_trim();
+    gpu_tex_trim(); t2_poll(); pw_step();
     {   /* build 102: flip-to-flip time on the GPU thread, for the hitch report */
         static uint64_t last;
         const uint64_t now = gpu_now_us();
@@ -5238,6 +6160,9 @@ static int gpu_flip_inner(uint32_t fb_va)
                 fprintf(stderr, "[LATE] %.2f s: %u ms, busy %u, %u draws | uploads %u in %u us, keys %u in %u, at once %u in %u, pack %u in %u | shaders %u us, syncs %u us\n",
                         now / 1e6, (unsigned)((now - last) / 1000), (b - busy) / 1000, s_gpu_draws - draws, s_lt_n[LT_UP], s_lt_us[LT_UP], s_lt_n[LT_KEY], s_lt_us[LT_KEY],
                         s_lt_n[LT_ONCE], s_lt_us[LT_ONCE], s_lt_n[LT_PUT], s_lt_us[LT_PUT], s_hf_sh_us - sh, y - sync);
+#if defined(__vita__)
+            { extern void fifs_waits_frame(int late) __attribute__((weak)); if (s_lt_on && fifs_waits_frame) fifs_waits_frame(last && now - last > 19000); }
+#endif
             memset(s_lt_us, 0, sizeof s_lt_us); memset(s_lt_n, 0, sizeof s_lt_n);
             sh = s_hf_sh_us; busy = b; sync = y; draws = s_gpu_draws;
         }
@@ -5511,7 +6436,7 @@ static int gpu_flip_inner(uint32_t fb_va)
                     if (ab & 1024) g_fifs_text_hash = on;
                     if (ab & 2048) g_fifs_cull = on;
                     if (ab & 4096) g_fifs_ahead = on;
-                    if (ab & 8192) { extern uint32_t skin_spins; skin_spins = on ? 15000 : 3000; }
+                    if (ab & 8192) { extern uint32_t skin_spins; skin_spins = on ? 15000 : 3000; } if (ab & 16384) { extern int g_fifs_walk; g_fifs_walk = on; }
                 }
             }
 #endif
@@ -5568,9 +6493,11 @@ static int gpu_flip_inner(uint32_t fb_va)
                         t_fab = now;
                     }
                     fprintf(stderr, "[FPS]   pushbuffer state runs: %s\n", g_pb_fastrun ? "one call" : "a call per command");
-                    if (frames)
+                    if (frames) {
+                        fprintf(stderr, "[FPS]   textures read with a division in each pixel: %u a frame, as they come %u (%u of them by the product)\n", s_tw_div / frames, s_tw_direct / frames, s_tw_form3 / frames); s_tw_div = s_tw_direct = s_tw_form3 = 0;
                         fprintf(stderr, "[FPS]   texture binds per frame: %u sent, %u already bound%s\n", s_tb_sent / frames,
                                 s_tb_kept / frames, s_tb_on > 0 ? "" : " (RECOMP_GPU_TEXBIND=0)");
+                    }
                     s_tb_sent = s_tb_kept = 0;
                     if (fab > 0 && now - t_fab >= (uint64_t)fab * 1000000u) {
                         t_fab = now;
@@ -5724,8 +6651,9 @@ typedef struct GpuVsh {
      * (1 when that is 1.0), form 2 = 1 + c[tw_c].comp (1 when that is 0) -- the game's bloom passes write
      * oTn = (uv, 0, 1) + c[n] with c[n].w = 0; checked per draw (gpu_draw_program) */
     uint8_t tw_f[4], tw_c[4], tw_comp[4];
+    uint8_t d0_unit;           /* oD0 is a D3DCOLOR (or 0, 1) as it came: inside [0,1] (gpu_lean) */
     uint8_t d1_zero;           /* build 127: oD1 is (0,0,0,1) whatever the inputs (vsh_alpha_analyze) */
-    int vs_job;                /* build 130: vs still compiling on the compiler thread (nv2a_shc.inc) */
+    int vs_job; char *src; uint32_t need; int nvars; struct { uint32_t need; GLuint vs; int job; } vars[8];   /* (gpu_vsh_pick; vs_job -1: nobody asked yet) build 130: vs still compiling on the compiler thread (nv2a_shc.inc) */
     /* Where oD0.w and oD1.w (diffuse and specular alpha) come from, worked
      * out once per program (vsh_alpha_analyze): for skipping an alpha test
      * that cannot fail. kind: 0 never written (1.0), 1 a constant c[a].comp b,
@@ -5779,7 +6707,7 @@ static int s_vsh_cfull;        /* ... or 1: the program keeps all 192 */
  * 88: the skinned programs' palette reads spent ~230 of their 340-387 Vita instructions on
  * per-access float clamps; 106-151 with one clamp). The same values for every in-range index.
  * RECOMP_GPU_RELONCE=0: per access as before. */
-static int s_vsh_kmin, s_vsh_kmax, s_vsh_relonce;
+static int s_vsh_kmin, s_vsh_kmax, s_vsh_relonce; static int vsh_viewport_end(uint32_t start, uint32_t *pmul, uint32_t *pmad); static void vsh_end_text(Sb *b); static uint32_t s_vsh_lit_k, gpu_vsh_lit(uint32_t gen, uint32_t start); static void vsh_lit_text(Sb *b, size_t at, int vend); enum { VSH_LIT = 0x10000 };   // (at the end of the file)
 #define GPU_MAX_VSH 256
 static GpuVsh s_vshs[GPU_MAX_VSH];
 #define GPU_VSH_HT 1024
@@ -5959,7 +6887,7 @@ static GLuint gpu_vsh_compile(uint32_t start, uint32_t attr_fmt, uint32_t fog_ke
             else
                 sb_add(&b, "  vec4 V%d = a%d;\n", i, i);
         }
-    for (s = start; s < NV2A_VSH_SLOTS; s++) {
+    const size_t lit_at = b.n; const int lit = (fog_key & VSH_LIT) != 0; fog_key &= ~(uint32_t)VSH_LIT; uint32_t vmul = NV2A_VSH_SLOTS, vmad = NV2A_VSH_SLOTS; const int vend = vsh_viewport_end(start, &vmul, &vmad); for (s = start; s < NV2A_VSH_SLOTS; s++) {
         const uint32_t *ins = nv2a_vsh_slot(s);
         uint32_t mac = vfield(ins, 1, 21, 4), ilu = vfield(ins, 1, 25, 3);
         uint32_t mac_mask = vfield(ins, 3, 24, 4), ilu_mask = vfield(ins, 3, 16, 4);
@@ -6008,7 +6936,7 @@ static GLuint gpu_vsh_compile(uint32_t start, uint32_t attr_fmt, uint32_t fog_ke
         case 7: sb_add(&b, "    il = vec4(1.0, max(C.x,0.0), C.x > 0.0 ? pow(max(C.y,0.0), clamp(C.w,-127.9961,127.9961)) : 0.0, 1.0);\n"); break;
         default: break;
         }
-        if (mac && mac != 13 && mac_mask && tdst <= 12)
+        if (s == vmul || s == vmad) { if (tdst == 12) mac_mask = 0; if (vfield(ins, 3, 11, 1) && !oaddr) omask = 0; }   if (mac && mac != 13 && mac_mask && tdst <= 12)
             sb_add(&b, "    %s.%s = m.%s;\n", k_vreg[tdst], vsh_mask(mac_mask), vsh_mask(mac_mask));
         if (ilu && ilu_mask) {
             uint32_t it = mac ? 1u : tdst;
@@ -6023,7 +6951,7 @@ static GLuint gpu_vsh_compile(uint32_t start, uint32_t attr_fmt, uint32_t fog_ke
         sb_add(&b, "  }\n");
         if (vfield(ins, 3, 0, 1)) break;
     }
-    /* fog factor as fog_factor() computes it: u_fogp = (enable, px, py, -) */
+    if (lit) vsh_lit_text(&b, lit_at, vend);   /* fog factor as fog_factor() computes it: u_fogp = (enable, px, py, -) */
     sb_add(&b, "  float d = oFog.x, f;\n");
     switch (fog_key) {
     case 0x800: case 0x802: sb_add(&b, "  f = u_fogp.y + exp2(d*u_fogp.z*16.0) - 1.5;\n"); break;
@@ -6040,16 +6968,16 @@ static GLuint gpu_vsh_compile(uint32_t start, uint32_t attr_fmt, uint32_t fog_ke
                  "              k_ < 6.5 ? R6 : k_ < 7.5 ? R7 : k_ < 8.5 ? R8 : k_ < 9.5 ? R9 : k_ < 10.5 ? R10 : k_ < 11.5 ? R11 : %s;\n"
                  "    oD0 = vec4(clamp(r_.xyz*0.5+0.5, 0.0, 1.0), clamp(length(r_.xyz)*0.25, 0.004, 1.0)); }\n",
                  (used_in & 2u) ? "V1" : "vec4(0.0)");
-    sb_add(&b, "  v_fog = u_fogp.x > 0.5 ? clamp(f, 0.0, 1.0) : 1.0;\n"
+    sb_add(&b, "  v_fog = u_fogp.x > 0.5 ? clamp(f, 0.0, 1.0) : 1.0;\n"); if (vend) vsh_end_text(&b); else sb_add(&b,
                "  float w = oPos.w;\n"
                "  gl_Position = vec4((oPos.x * u_vp.x - 1.0) * w, (oPos.y * u_vp.y - 1.0) * w,\n"
-               "                     (oPos.z * u_vp.z * 2.0 - 1.0) * w, w);\n"
+               "                     (oPos.z * u_vp.z * 2.0 - 1.0) * w, w);\n"); sb_add(&b,
                "%s"
                "  v_d0 = oD0; v_d1 = oD1;\n"
                "  v_t0 = vec4(oT0.xy*u_tsv[0].xy, oT0.zw); v_t1 = vec4(oT1.xy*u_tsv[1].xy, oT1.zw);\n"
                "  v_t2 = vec4(oT2.xy*u_tsv[2].xy, oT2.zw); v_t3 = vec4(oT3.xy*u_tsv[3].xy, oT3.zw);\n}\n",
                vdbg);
-    sh = gpu_compile_or_queue(GL_VERTEX_SHADER, b.p, vo ? &vo->vs_job : NULL);
+    if (gpu_trim_on() && (vo->src = strdup(b.p))) { sh = 0; vo->vs_job = -1; } else sh = gpu_compile_or_queue(GL_VERTEX_SHADER, b.p, vo ? &vo->vs_job : NULL);
     free(b.p);
     return sh;
 }
@@ -6156,6 +7084,9 @@ static void vsh_alpha_analyze(uint32_t start, uint32_t attr_fmt, uint32_t attr_s
             if (from_il ? ilu == 1 : mac == 1) {               /* MOV */
                 x = from_il ? src[2][3] : src[0][3];
                 if (x.k == VS_CREF && !x.neg) { vo->tw_f[t] = 1; vo->tw_c[t] = x.a; vo->tw_comp[t] = x.b; }
+            } else if (!from_il && mac == 2) {                 /* fifastreet: MUL by a constant that is 1 (from Shrek 2) */
+                x = vsym_mul(src[0][3], src[1][3]);
+                if (x.k == VS_CREF && !x.neg) { vo->tw_f[t] = 3; vo->tw_c[t] = x.a; vo->tw_comp[t] = x.b; }
             } else if (!from_il && (mac == 3 || mac == 4)) {    /* ADD, MAD: one + a constant */
                 x = mac == 3 ? src[0][3] : vsym_mul(src[0][3], src[1][3]);
                 y = src[2][3];
@@ -6173,6 +7104,10 @@ static void vsh_alpha_analyze(uint32_t start, uint32_t attr_fmt, uint32_t attr_s
         vo->dw_neg[i] = x.neg; vo->dw_a[i] = x.a; vo->dw_b[i] = x.b;
         vo->dw_kind[i] = x.k == VS_ONE && !x.neg ? 0 : x.k == VS_CREF ? 1 : x.k == VS_ATTR ? 2 : 3;
         if (x.k == VS_ZERO) { vo->dw_kind[i] = 1; vo->dw_a[i] = 0xFF; }   /* constant 0 */
+    }
+    for (vo->d0_unit = 1, i = 0; i < 4; i++) {
+        const VSym x = od[0][i];
+        if (x.neg || !(x.k == VS_ZERO || x.k == VS_ONE || (x.k == VS_ATTR && (attr_fmt >> (x.a & 15) & 1)))) vo->d0_unit = 0;
     }
     vo->d1_zero = od[1][0].k == VS_ZERO && od[1][1].k == VS_ZERO && od[1][2].k == VS_ZERO
                && od[1][3].k == VS_ONE && !od[1][3].neg;          /* build 127: oD1 left at (0,0,0,1) */
@@ -6767,7 +7702,7 @@ static VIv vsh_alpha_slice_eval_full_x(const GpuVsh *v, int which)
 static GpuVsh *gpu_vsh_current(uint32_t attr_fmt, uint32_t attr_sz)
 {
     uint32_t gen = nv2a_vsh_program_gen(), start = nv2a_vsh_start(), s;
-    uint32_t fog_key = s_gpu.fog_mode;
+    uint32_t fog_key = s_gpu.fog_mode | gpu_vsh_lit(gen, start);
     GpuVsh *v;
     int i, found_final = 0;
 
@@ -7357,6 +8292,28 @@ static int gpu_atest_never_fails(int use_rc)
     return r;
 }
 
+// fifastreet: the title draws most of a venue and its players blended by the source's alpha, with textures and colours whose alpha
+// is 1: the pixel is the source's. Drawn without the blend the picture is the same and the chip can leave out what they hide. The
+// alpha test's own analysis proves it (alpha never under 255); the test then passes too. FIFS_OPAQUE=0: as before
+static int gpu_blend_is_opaque(int use_rc)
+{
+    static int on = -1;
+    const uint32_t func = s_gpu.alpha_func, ref = s_gpu.alpha_ref;
+    GpuVsh *v = (GpuVsh *)s_at_vsh;
+    int r;
+    if (!s_gpu.blend_enable || !s_gpu.alpha_test || s_gpu.blend_sfactor != 0x302 || s_gpu.blend_dfactor != 0x303 || s_sv_alias || !v
+        || (s_gpu.blend_equation && s_gpu.blend_equation != 0x8006) || !(((func & 7) == 4 && (ref & 0xFF) < 255) || (func & 7) >= 6))
+        return 0;
+    if (on < 0) { const char *e = getenv("FIFS_OPAQUE"), *a = getenv("RECOMP_GPU_ATEST"); on = !(e && e[0] == '0') && !(a && a[0] == '0'); }
+    if (!on) return 0;
+    const uint8_t nf = v->noscan_fail, ns = v->noscan_skip;
+    s_gpu.alpha_func = 0x206; s_gpu.alpha_ref = 255;
+    r = gpu_atest_never_fails_x(use_rc);
+    s_gpu.alpha_func = func; s_gpu.alpha_ref = ref;
+    if (!r) { v->noscan_fail = nf; v->noscan_skip = ns; }
+    return r;
+}
+
 typedef struct { GpuVsh *v; GpuProg *f; GLuint prog; GpuLocs l; uint32_t const_gen; float *clast; } GpuPair;
 #define GPU_MAX_PAIR 2048
 static GpuPair s_pairs[GPU_MAX_PAIR];
@@ -7369,8 +8326,8 @@ static int16_t s_pair_ht[GPU_PAIR_HT];      /* index + 1 into s_pairs, by (v, f)
  * left out for RECOMP_SHC_MAXSKIP ms (build 131, 1000); otherwise 0, and the draw is left out */
 static int gpu_shc_ready(struct GpuVsh *v, GpuProg *f)
 {
-    const int wait = (int)shc_pending() >= s_shc_burst;
-    if (v && v->vs_job) v->vs = shc_take(GL_VERTEX_SHADER, &v->vs_job, wait || shc_overdue(v->vs_job));
+    const int wait = (int)shc_pending() >= s_shc_burst || s_kblend == 4;     // (the first draw of a target nobody cleared)
+    if (v && v->src && v->need != f->need) gpu_vsh_pick(v, f->need); if (v && v->vs_job) v->vs = shc_take(GL_VERTEX_SHADER, &v->vs_job, wait || shc_overdue(v->vs_job));
     if (f && f->fs_job) f->fs = shc_take(GL_FRAGMENT_SHADER, &f->fs_job, wait || shc_overdue(f->fs_job));
     if ((v && v->vs_job) || (f && f->fs_job)) { s_shc_n_skip++; return 0; }
     return 1;
@@ -7395,9 +8352,9 @@ static GpuPair *gpu_pair_for(GpuVsh *v, GpuProg *f)
     pr = &s_pairs[s_npairs++];
     pr->v = v;
     pr->f = f;
-    pr->prog = gpu_link(v->vs, f->fs);
+    pr->prog = pw_link(gpu_vs_for(v, f), f->fs);
     pr->const_gen = 0xFFFFFFFFu;
-    gpu_get_locs(pr->prog, &pr->l);
+    pw_locs(pr->prog, &pr->l);
     return last = pr;
 }
 
@@ -8452,7 +9409,7 @@ static void gpu_repro_flip(void)
 // fifastreet: the cached copies that have matched for long are checked against the title's memory by a thread of
 // the fourth core, a frame's worth at a time: those reads are nearly all cache misses. The reader takes the answers
 // at the next frame, and a copy that no longer matches is checked by the draw itself from then on. FIFS_CHK=0: off
-#define CHK_WORDS 0x6000
+#define CHK_WORDS 0x6000                // (and CHK_TEX: from here on the entry is a texture's)
 typedef struct {
 	uint32_t n;                    // words in use
 	uint32_t w[CHK_WORDS];         // jobs: entry | size << 16, key, check, check2 or attributes, address, count...
@@ -8461,7 +9418,7 @@ static ChkList s_chk[2];
 static int s_chk_fill, s_chk_on = -1;
 static volatile int s_chk_state;       // 0 nothing given, 1 with the thread, 2 answered
 static SceUID s_chk_sema;
-static uint32_t s_chk_given, s_chk_lost, s_chk_changed;
+static uint32_t s_chk_given, s_chk_lost, s_chk_changed, s_chk_tex_changed; enum { CHK_TEX = 0xF000 }; static void chk_tex_again(const uint32_t *j, uint32_t stable);
 
 static int chk_thread(SceSize args, void *argp) {
 	for (;;) {
@@ -8470,7 +9427,7 @@ static int chk_thread(SceSize args, void *argp) {
 		ChkList *l = &s_chk[s_chk_fill ^ 1];
 		for (uint32_t at = 0; at < l->n; at += l->w[at] >> 16) {
 			uint32_t *j = &l->w[at];
-			if (j[3] == 0) {       // vertices: na, nv, then address, stride and bytes of each attribute
+			if (j[3] == 4) j[3] = gpu_tex_hash_of((const Texture *)&j[5], j[4]) == j[2] ? 2 : 3; else if (j[3] == 0) {       // (a texture: samples left out, and the Texture) vertices: na, nv, then address, stride and bytes of each attribute
 				const uint32_t na = j[4], nv = j[5], samp[5] = { 0, nv - 1, nv / 2, nv / 4, (nv * 3) / 4 };
 				uint32_t check = 0;
 				for (uint32_t k = 0; k < na; k++)
@@ -8521,7 +9478,7 @@ static void chk_frame(void) {
 	if (!s_chk_on)
 		return;
 	if (s_chk_state == 1) {        // still at it: this frame's go unasked
-		s_chk[s_chk_fill].n = 0;
+		for (l = &s_chk[s_chk_fill]; l->n; l->n = 0) for (uint32_t at = 0; at < l->n; at += l->w[at] >> 16) if ((l->w[at] & 0xFFFFu) >= CHK_TEX) chk_tex_again(&l->w[at], 16);
 		s_chk_lost++;
 		return;
 	}
@@ -8530,7 +9487,7 @@ static void chk_frame(void) {
 	if (s_chk_state == 2)
 		for (uint32_t at = 0; at < l->n; at += l->w[at] >> 16) {
 			const uint32_t *j = &l->w[at];
-			VcEntry *e = &s_vc[j[0] & 0xFFFFu];
+			if ((j[0] & 0xFFFFu) >= CHK_TEX) { if (j[3] == 3) chk_tex_again(j, 0); continue; } VcEntry *e = &s_vc[j[0] & 0xFFFFu];
 			if (j[3] == 3 && e->used && e->key[0] == j[1] && e->check == j[2]) {
 				e->stable = 0;
 				s_chk_changed++;
@@ -8546,11 +9503,197 @@ static void chk_frame(void) {
 	__sync_synchronize();
 	sceKernelSignalSema(s_chk_sema, 1);
 	if (!(s_chk_given & 4095u))
-		fprintf(stderr, "[CHK] %u frames checked, %u left out, %u copies found changed\n", s_chk_given, s_chk_lost, s_chk_changed);
+		fprintf(stderr, "[CHK] %u frames checked, %u left out, %u copies and %u textures found changed\n", s_chk_given, s_chk_lost, s_chk_changed, s_chk_tex_changed);
 }
 #endif
 
+static int gpu_draw_program_x(void);
+static int gpu_draw_program(void);
+#if defined(__vita__)
+// fifastreet: the blur of the replays and gamebreakers. The title adds the glow to the back buffer, mixes the small picture of the frame
+// before into it, copies the result to that small picture and goes on with the score: the back buffer is left and taken up again for that
+// one copy, 3 ms of the chip. Nobody reads it before the next frame, so it is put together at the end of this one instead, out of
+// a small copy of the scene taken while the back buffer was out anyway (before the glow), with the title's own glow drawn over it too:
+//     new = old x K + (scene x G + glow) x (1 - K)
+// FIFS_BLUR=0: as the title does; 2: both ways, and both pictures written to blur*.bmp after 60 frames
+static struct { GpuRT pre, test; uint32_t va, k, seen, ready, due; int run, on; } s_bl = { .on = -1, .seen = 0xFFFFFF00u, .ready = 0xFFFFFF00u, .due = 0xFFFFFF00u };
+
+static void gpu_blur_target(GpuRT *rt)
+{
+    if (rt->fbo) return;
+    memset(rt, 0, sizeof *rt);
+    rt->w = 1280; rt->h = 480; rt->lw = 640;            // (the positions of what is drawn into it are the back buffer's)
+    rt->tw = rt->cw = 320; rt->th = rt->ch = 240;
+    glGenTextures(1, &rt->tex);
+    gpu_tb_bind(GL_TEXTURE_2D, rt->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 320, 240, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &rt->fbo);
+    glq_fg_fbo_class(rt->fbo, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, rt->fbo);
+    s_cur_fbo = rt->fbo;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt->tex, 0);
+}
+
+/* The whole of `tex` over the whole of a target of w x h: as it is (part < 0), or that part of it and the rest of what is there */
+static int gpu_blur_quad(GLuint fbo, GLuint tex, float part, int w, int h)
+{
+    static const float q[16] = { -1, -1, 0, 0,   1, -1, 1, 0,   -1, 1, 0, 1,   1, 1, 1, 1 };
+    static GLuint prog;
+    static GLint loc, loc_a, loc_s;
+    static int bad;
+    int a;
+    if (bad) return 0;
+    if (!prog) {
+        prog = gpu_link(gpu_compile(GL_VERTEX_SHADER, k_present_vs), gpu_compile(GL_FRAGMENT_SHADER,
+            "uniform sampler2D u_tex;\nuniform float u_a;\nuniform vec2 u_s;\nvoid main() { vec4 c = texture2D(u_tex, gl_FragCoord.xy * u_s); gl_FragColor = vec4(c.rgb, u_a); }\n"));
+        if (!prog) { bad = 1; fprintf(stderr, "[GPU] the blur's copy does not compile\n"); return 0; }
+        loc = glGetUniformLocation(prog, "u_tex"); loc_a = glGetUniformLocation(prog, "u_a"); loc_s = glGetUniformLocation(prog, "u_s");
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    s_cur_fbo = fbo;
+    gpu_viewport(0, 0, w, h);
+    gpu_scissor(0, 0, 0, 0, 0);
+    if (part >= 0.0f) { glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); } else glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gpu_use_program(prog);
+    gpu_tb_active(0);
+    gpu_tb_bind(GL_TEXTURE_2D, tex);
+    glUniform1i(loc, 0);
+    glUniform1f(loc_a, part >= 0.0f ? part : 1.0f);
+    glUniform2f(loc_s, 1.0f / (float)w, 1.0f / (float)h);
+    for (a = 1; a < 16; a++) glDisableVertexAttribArray(a);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, q);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gpu_state_forget();
+    return 1;
+}
+
+// The drops of water: the title copies the scene to a 256x256 picture once everything else is drawn, and up to 28 drops show it bent.
+// That copy, too, leaves the back buffer and takes it up again. From the second frame on it is made a little later, before the glow's,
+// when the back buffer is out anyway, and the drops show the picture of the frame before. FIFS_LATECOPY=0: as the title does
+static struct { uint32_t va, seen, due, n; int on; } s_lc = { .on = -1, .seen = 0xFFFFFF00u, .due = 0xFFFFFF00u };
+
+static void gpu_late_now(void)
+{
+    GpuRT *to = gpu_rt_find(s_lc.va);
+    const GpuRT *scene = NULL;
+    int i;
+    s_lc.due = s_gpu_frame - 1000u;
+    for (i = 0; i < s_nrts; i++)
+        if (s_rts[i].tex && s_rts[i].w >= 1024 && s_rts[i].last_frame == s_gpu_frame) scene = &s_rts[i];
+    if (!to || !to->tex || !scene) return;
+    gpu_blur_quad(to->fbo, scene->tex, -1.0f, to->tw, to->th);
+    to->last_frame = s_gpu_frame;
+    if (!s_lc.n++) fprintf(stderr, "[GPU] f%u the copy for the drops made with the glow's, %dx%d\n", s_gpu_frame, to->tw, to->th);
+}
+
+static int gpu_late_before(void)
+{
+    const GpuRT *from;
+    GpuRT *to;
+    if (s_lc.on < 0) { const char *e = getenv("FIFS_LATECOPY"); s_lc.on = !(e && e[0] == '0'); }
+    if (!s_lc.on || s_gpu.blend_enable || s_gpu.idx_count != 4 || !s_gpu.pitch || s_gpu.pitch / surface_bpp() > 320) return 0;
+    from = gpu_rt_find(s_gpu.texs[0].offset);
+    if (!from || from->w < 1024) return 0;
+    if (s_lc.due == s_gpu_frame) { gpu_late_now(); return 0; }          // (the glow's copy: now)
+    to = gpu_rt_find(dma_resolve(s_gpu.color_offset));
+    if (!to || !to->tex || to->w != 256 || s_gpu.clip_w != 256 || s_gpu.clip_h != 256) return 0;
+    if (s_gpu_frame - s_lc.seen != 1u || s_lc.va != to->va) { s_lc.va = to->va; s_lc.seen = s_gpu_frame; return 0; }
+    s_lc.seen = s_lc.due = s_gpu_frame;
+    return 1;
+}
+
+/* Before each draw. 1: it is not to be drawn */
+static int gpu_blur_before(void)
+{
+    if (!s_rt_force && s_gpu.texs[0].valid && gpu_late_before()) return 1;
+    if (s_bl.on < 0) { const char *e = getenv("FIFS_BLUR"); s_bl.on = e ? atoi(e) : 1; }
+    if (!s_bl.on || s_rt_force || !s_gpu.texs[0].valid) return 0;
+    if (s_gpu.blend_enable) {
+        if (s_gpu.blend_sfactor == 1 && s_gpu.blend_dfactor == 0x8001) {        // the glow
+            GpuRT *scene;
+            const GpuRT *from;
+            if (s_gpu_frame - s_bl.seen != 1u || s_bl.ready == s_gpu_frame || s_gpu.idx_count != 4) return 0;
+            from = gpu_rt_find(s_gpu.texs[0].offset);
+            scene = gpu_rt_find(dma_resolve(s_gpu.color_offset));
+            if (!from || from->w > 320 || from->last_frame != s_gpu_frame || !scene || scene->w < 1024 || !scene->tex || s_cur_fbo == scene->fbo) return 0;
+            if (!s_bl.pre.fbo) { gpu_blur_target(&s_bl.pre); if (s_bl.on == 2) gpu_blur_target(&s_bl.test); }
+            if (!gpu_blur_quad(s_bl.pre.fbo, scene->tex, -1.0f, 320, 240)) { s_bl.on = 0; return 0; }
+            {   // (no depth nor stencil there, and what the title tests them for always passes: gpu_glow_ds)
+                const uint32_t dt = s_gpu.depth_test, se = s_gpu.stencil_enable, draws = s_gpu_draws;
+                static int told;
+                s_rt_force = &s_bl.pre;
+                s_gpu.depth_test = 0; s_gpu.stencil_enable = 0;
+                if (gpu_draw_program() && s_gpu_draws != draws) s_bl.ready = s_gpu_frame;
+                s_gpu.depth_test = dt; s_gpu.stencil_enable = se;
+                s_rt_force = NULL;
+                if (!told++) fprintf(stderr, "[GPU] f%u the glow over the small copy of the scene: %u draws, depth %u/%X stencil %u/%X ref %X\n", s_gpu_frame, s_gpu_draws - draws, dt, s_gpu.depth_func, se, s_gpu.stencil_func, s_gpu.stencil_ref);
+            }
+        } else if (s_gpu.blend_sfactor == 0x8001 && s_gpu.blend_dfactor == 0x8002) {   // the frame before, mixed in
+            const GpuRT *from = gpu_rt_find(s_gpu.texs[0].offset);
+            const uint32_t c = s_gpu.blend_color & 0xFFFFFF;
+            if (!from || from->tw != 320 || from->th != 240 || s_gpu_frame - from->last_frame != 1u || (c & 0xFF) * 0x10101u != c) return 0;
+            s_bl.run = s_gpu_frame - s_bl.seen == 1u ? s_bl.run + 1 : 0;
+            s_bl.seen = s_gpu_frame; s_bl.va = from->va; s_bl.k = c & 0xFF;
+        }
+    } else if (s_bl.seen == s_gpu_frame && s_bl.ready == s_gpu_frame && s_bl.due != s_gpu_frame && dma_resolve(s_gpu.color_offset) == s_bl.va) {     // its copy
+        const GpuRT *from = gpu_rt_find(s_gpu.texs[0].offset);
+        GpuRT *to = gpu_rt_find(s_bl.va);
+        if (!from || from->w < 1024 || !to || !to->tex || s_gpu.idx_count != 4) return 0;
+        s_bl.due = s_gpu_frame;
+        if (s_bl.on == 2) return 0;
+        to->last_frame = s_gpu_frame;
+        return 1;
+    }
+    return 0;
+}
+
+/* At the flip */
+static void gpu_blur_end(void)
+{
+    static uint32_t n;
+    GpuRT *to;
+    if (s_lc.due == s_gpu_frame) gpu_late_now();
+    if (s_bl.due != s_gpu_frame) return;
+    s_bl.due = s_gpu_frame - 1000u;
+    to = s_bl.on == 2 ? &s_bl.test : gpu_rt_find(s_bl.va);
+    if (!to || !to->tex) return;
+    gpu_blur_quad(to->fbo, s_bl.pre.tex, 1.0f - (float)s_bl.k / 255.0f, 320, 240);
+    if (!n++) fprintf(stderr, "[GPU] f%u the blur's copy at the end of the frame, %u of 255 of the one before\n", s_gpu_frame, s_bl.k);
+    if (s_bl.on == 2 && s_bl.run == 60 && (to = gpu_rt_find(s_bl.va)) != NULL) {
+        glFinish();
+        gpu_dump_rt(&s_bl.test, "ux0:data/fifastreet/blur_skip");        // (the first one read may still be being drawn)
+        gpu_dump_rt(to, "ux0:data/fifastreet/blur_title");
+        gpu_dump_rt(&s_bl.test, "ux0:data/fifastreet/blur_ours");
+        gpu_dump_rt(&s_bl.pre, "ux0:data/fifastreet/blur_pre");
+    }
+}
+#endif
 static int gpu_draw_program(void)
+{
+#if defined(__vita__)
+    if (gpu_blur_before()) return 1;
+#endif
+    if (gpu_kb_two()) {
+        const uint32_t draws = s_gpu_draws;
+        int r;
+        s_kb_pass = 1; r = gpu_draw_program_x();
+        // (its shader still compiling: neither)
+        if (r && s_gpu_draws != draws && !s_kb_swap) { s_kb_pass = 2; r = gpu_draw_program_x(); }
+        s_kb_pass = 0;
+        return r;
+    }
+    return gpu_draw_program_x();
+}
+static int gpu_draw_program_x(void)
 {
     GpuRT *rt;
     GpuProg *f;
@@ -8623,15 +9766,22 @@ static int gpu_draw_program(void)
         for (t = 0; t < 4; t++)
             if (((s_cur_tw >> t) & 1u) && v->tw_f[t]) {
                 const float cw = nv2a_vsh_constant(v->tw_c[t])[v->tw_comp[t] & 3];
-                if (v->tw_f[t] == 1 ? cw == 1.0f : cw == 0.0f) s_cur_tw &= (uint8_t)~(1u << t);
+                if (v->tw_f[t] == 3) {      // (0 too: the fragment program divides by 1 then) FIFS_TMUL=0: divided as before
+                    static int on = -1;
+                    if (on < 0) { const char *e = getenv("FIFS_TMUL"); on = !(e && e[0] == '0'); }
+                    if (on && (cw == 1.0f || cw == 0.0f)) s_cur_tw &= (uint8_t)~(1u << t), s_tw_form3++;
+                } else if (v->tw_f[t] == 1 ? cw == 1.0f : cw == 0.0f) s_cur_tw &= (uint8_t)~(1u << t);
             }
     }
+    for (int t = 0; t < 4; t++) if (s_gpu.texs[t].valid) { if ((s_cur_tw >> t) & 1u) s_tw_div++; else s_tw_direct++; }
     s_cur_d1z = v->d1_zero;
+    s_cur_d0u = v->d0_unit;
     rt = gpu_prepare(&f, ts);
     s_at_range_due = 0;
     s_at_vsh = NULL;
     s_cur_tw = 0xFF;
     s_cur_d1z = 0;
+    s_cur_d0u = 0;
     GPU_T_ADD(t0, s_t_prep);
     if (!rt)
         return 1;
@@ -9561,4 +10711,782 @@ static int gpu_draw_program(void)
 #endif
     note_drawn();
     return 1;
+}
+
+// fifastreet: whether a texture that has matched for long is to be compared with the title's memory by this draw. The samples (~200 a
+// texture, nearly all cache misses) are read by the fourth core's thread, as the copies of vertices are (chk_thread): one in two frames,
+// and the answer is taken two frames later, so a change is seen at most as late (3 frames) as when the draw looked itself one in four. A texture
+// that no longer matches is looked at by the draws from then on, and sent again then. The videos (0x24) stay with the draw. FIFS_CHKTEX=0: as before. Down here so that the line numbers GCC's counts go by stay as they were
+#if defined(__vita__)
+static void chk_tex_again(const uint32_t *j, uint32_t stable) {
+	GpuTex *e = &s_texs[(j[0] & 0xFFFFu) - CHK_TEX];
+	if (e->tex && e->va == ((const Texture *)&j[5])->offset && e->hash == j[1] && e->stable > stable) {
+		e->stable = (uint8_t)stable;
+		if (!stable) {
+			e->quick_ok = 0;       // (or it was only the quarter of the samples: they are taken again)
+			s_chk_tex_changed++;
+		}
+	}
+}
+#endif
+static int chk_tex_due(GpuTex *e, const Texture *t) {
+	const uint32_t i = (uint32_t)(e - s_texs);
+#if defined(__vita__)
+	enum { WORDS = 5 + sizeof(Texture) / 4 };
+	static int on = -1;
+	if (__builtin_expect(on < 0, 0)) {
+		const char *s = getenv("FIFS_CHKTEX");
+		on = !(s && s[0] == '0');
+	}
+	if (on && s_chk_on > 0 && e->stable >= 32 && e->quick_ok && !e->hd_wait) {
+		ChkList *l = &s_chk[s_chk_fill];
+		if ((s_gpu_frame + i) & 1u)
+			return 0;
+		if (l->n + WORDS <= CHK_WORDS) {
+			uint32_t *j = &l->w[l->n];
+			const int quick = g_fifs_draw && ((s_gpu_frame >> 2) & 3u) && !(e->fmt == 0x0B && g_fifs_text_hash);
+			l->n += WORDS;
+			j[0] = (CHK_TEX + i) | (uint32_t)WORDS << 16;
+			j[1] = e->hash;
+			j[2] = quick ? e->quick : e->hash;
+			j[3] = 4;
+			j[4] = quick ? 4 : 1;
+			memcpy(&j[5], t, sizeof *t);
+			e->checked_frame = s_gpu_frame;
+			return 0;
+		}
+	}
+#endif
+	return ((s_gpu_frame + i) & 3u) == 0;
+}
+
+// fifastreet: every vertex shader left 29 floats for each vertex -- two colours, the fog and four texture coordinates of four --
+// and most fragment shaders read five to eight of them. The chip writes all of them to its parameter buffer, vertex by vertex, and
+// reads them again tile by tile. The fragment shader is written first and looked through: what it does not read is not declared, and
+// each vertex shader is made to leave just that. 3 bits each, the floats kept: v_d0, v_d1, v_fog, v_t0..v_t3. FIFS_VTRIM=0: as before
+#define VS_NEED_SET (1u << 31)          // (so that "nothing" is not "not known yet")
+#define VS_NEED_ALL (VS_NEED_SET | 4u | 4u << 3 | 1u << 6 | 4u << 9 | 4u << 12 | 4u << 15 | 4u << 18)
+static const char *const k_vary[7] = { "v_d0", "v_d1", "v_fog", "v_t0", "v_t1", "v_t2", "v_t3" };
+static int gpu_trim_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FIFS_VTRIM"); on = !(e && e[0] == '0'); }
+    return on && s_dbg_period <= 0;
+}
+// The first `from` becomes `to`
+static void sb_swap(Sb *b, const char *from, const char *to)
+{
+    char *at = strstr(b->p, from), *rest;
+    if (!at) { fprintf(stderr, "[GPU] shader trim: no \"%s\"\n", from); return; }
+    rest = strdup(at + strlen(from));
+    b->n = (size_t)(at - b->p); *at = 0;
+    sb_add(b, "%s%s", to, rest);
+    free(rest);
+}
+static uint32_t gpu_trim_reads(Sb *b)
+{
+    uint32_t need = VS_NEED_SET;
+    int i;
+    if (!gpu_trim_on() || !strstr(b->p, "  R3 = vec4(u_fogc.rgb, ")) return VS_NEED_ALL;
+    for (i = 0; i < 7; i++) {
+        const char *head = strstr(b->p, "  R3 = vec4(u_fogc.rgb, "), *body = strchr(head, '\n'), *q;
+        char k[12], from[48], to[64];
+        uint32_t c = strstr(body, k_vary[i]) ? 4 : 0;
+        if (i == 2) {
+            if (!strncmp(body - 8, " v_fog);", 8)) need |= 1u << 6;
+            else sb_swap(b, " varying float v_fog;", "");
+            continue;
+        }
+        if (i < 2) {            // the colours, read through R4 and R5
+            snprintf(k, sizeof k, "R%d.", 4 + i);
+            if (!c && strstr(body, k)) c = 3;
+            snprintf(k, sizeof k, "R%d.a", 4 + i);
+            if (strstr(body, k)) c = 4;
+            snprintf(from, sizeof from, "R%d=%s", 4 + i, k_vary[i]);
+            if (!strstr(b->p, from)) c = 0;                     // (a constant in its place)
+            else if (c < 4) { snprintf(to, sizeof to, c ? "R%d=vec4(%s,1.0)" : "R%d=vec4(0.0,0.0,0.0,1.0)", 4 + i, k_vary[i]); sb_swap(b, from, to); }
+            snprintf(from, sizeof from, "varying vec4 %s;", k_vary[i]);
+        } else {
+            if (c) {            // only as v_tN.xy?
+                c = 2;
+                for (q = strstr(body, k_vary[i]); q; q = strstr(q + 4, k_vary[i])) if (strncmp(q + 4, ".xy", 3)) c = 4;
+            }
+            snprintf(k, sizeof k, "tc[%d]", i - 3);
+            if (strstr(body, k)) c = 4;
+            if (c < 4) {
+                snprintf(from, sizeof from, "%s=%s;", k, k_vary[i]);
+                snprintf(to, sizeof to, c ? "%s=fvec4(%s,0.0,1.0);" : "%s=fvec4(0.0,0.0,0.0,1.0);", k, k_vary[i]);
+                sb_swap(b, from, to);
+            }
+            snprintf(from, sizeof from, "varying fvec4 %s;", k_vary[i]);
+        }
+        to[0] = 0;
+        if (c) snprintf(to, sizeof to, i < 2 ? "varying vec3 %s;" : "varying fvec2 %s;", k_vary[i]);
+        if (c < 4) sb_swap(b, from, to);
+        need |= c << (3 * i);
+    }
+    return need;
+}
+// The vertex shader `src` with the outputs of `need` only
+static GLuint gpu_trim_vs(const char *src, uint32_t need, int *job)
+{
+    Sb b = {0};
+    GLuint s;
+    int i;
+    sb_add(&b, "%s", src);
+    for (i = 0; i < 7; i++) {
+        const uint32_t c = (need >> (3 * i)) & 7u;
+        char from[32], to[32], *at, *end;
+        if (c == (i == 2 ? 1u : 4u)) continue;
+        snprintf(from, sizeof from, "varying %s %s;", i == 2 ? "float" : "vec4", k_vary[i]);
+        to[0] = 0;
+        if (c) snprintf(to, sizeof to, "varying vec%u %s;", (unsigned)c, k_vary[i]);
+        sb_swap(&b, from, to);
+        snprintf(from, sizeof from, "%s = ", k_vary[i]);
+        if (!(at = strstr(b.p, from)) || !(end = strchr(at, ';'))) continue;
+        {   // "v_x = <e>;" goes, or becomes "v_x = (<e>).xy;"
+            const size_t fl = strlen(from), el = (size_t)(end - at) - fl;
+            char *e = (char *)malloc(el + 1), *rest = strdup(end + 1);
+            memcpy(e, at + fl, el); e[el] = 0;
+            b.n = (size_t)(at - b.p); *at = 0;
+            if (c) sb_add(&b, "%s(%s).%s;", from, e, c == 2 ? "xy" : "xyz");
+            sb_add(&b, "%s", rest);
+            free(e); free(rest);
+        }
+    }
+    s = job ? gpu_compile_or_queue(GL_VERTEX_SHADER, b.p, job) : pw_compile(GL_VERTEX_SHADER, b.p);
+    free(b.p);
+    return s;
+}
+
+static GLuint gpu_trim_fs(Sb *b, GpuProg *p)
+{
+    p->need = gpu_trim_reads(b);
+    return gpu_compile_or_queue(GL_FRAGMENT_SHADER, b->p, &p->fs_job);
+}
+// The vertex shader of the batches transformed here, for this fragment shader
+static GLuint gpu_trim_kvs(GpuProg *p)
+{
+    static struct { uint32_t need; GLuint vs; } kvs[16];
+    int k = 0;
+    while (k < 15 && kvs[k].need && kvs[k].need != p->need) k++;
+    if (kvs[k].need != p->need) { kvs[k].need = p->need; kvs[k].vs = gpu_trim_vs(k_vs, p->need, NULL); }
+    return kvs[k].vs;
+}
+// Some things are drawn twice, the second time only where the depth is the same (Barra's floor), and with another fragment shader.
+// Two trimmed vertex shaders compiled apart could round the position differently: so what the program does write stays, read or not,
+// and both get the same one. FIFS_VSAME=0: only what is read
+static int gpu_vsame(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FIFS_VSAME"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static uint32_t gpu_vs_writes(const char *src, uint32_t need)
+{
+    static const char *const out[7] = { "oD0", "oD1", "oFog", "oT0", "oT1", "oT2", "oT3" };
+    int i;
+    for (i = 0; i < 7; i++) {
+        char a[16], b[16];
+        if (i == 2 || (need >> (3 * i) & 7u)) continue;
+        snprintf(a, sizeof a, "    %s.", out[i]); snprintf(b, sizeof b, "  %s = ", out[i]);
+        if (strstr(src, a) || strstr(src, b)) need |= (i == 0 ? 4u : i == 1 ? 3u : 2u) << (3 * i);
+    }
+    return need;
+}
+// The vertex shader with the outputs this fragment shader reads
+static void gpu_vsh_pick(GpuVsh *v, uint32_t need)
+{
+    int i;
+    if (gpu_vsame()) need = gpu_vs_writes(v->src, need);
+    if (v->need == need) return;
+    for (i = 0; i < v->nvars; i++)
+        if (v->vars[i].need == v->need) { v->vars[i].vs = v->vs; v->vars[i].job = v->vs_job; }
+    for (i = 0; i < v->nvars && v->vars[i].need != need; i++) ;
+    if (i == v->nvars) {
+        if (i == 8) i = 7; else v->nvars++;                  // (the pairs already linked do not need it any more)
+        v->vars[i].need = need; v->vars[i].job = 0;
+        snprintf(s_dump_tag, sizeof s_dump_tag, "%08X_%X", v->hash, need & ~VS_NEED_SET);
+        v->vars[i].vs = gpu_trim_vs(v->src, need, &v->vars[i].job);
+    }
+    v->need = need; v->vs = v->vars[i].vs; v->vs_job = v->vars[i].job;
+}
+
+// For a pair that is new: its vertex shader, waited for if it is still compiling (gpu_shc_ready has usually seen to it before)
+static GLuint gpu_vs_for(GpuVsh *v, GpuProg *f)
+{
+    if (v->src && v->need != f->need) gpu_vsh_pick(v, f->need);
+    if (v->vs_job > 0) v->vs = shc_take(GL_VERTEX_SHADER, &v->vs_job, 1);
+    return v->vs;
+}
+
+// fifastreet: Direct3D ends every vertex program with the viewport: oPos.xyz = oPos.xyz * c58 * (1 / oPos.w) + c59. The chip wants
+// the position before the divide, so the end of ours took that out again: some ten instructions a vertex, a reciprocal among them,
+// that come to a product and a sum. The slots of those two instructions, when the program ends that way. FIFS_VSPOS=0: as before
+static int vsh_viewport_end(uint32_t start, uint32_t *pmul, uint32_t *pmad)
+{
+    static int on = -1;
+    uint32_t s, mul = 0, mad = 0, end = 0, rcc = 0xFF;
+    int w, nmul = 0, nmad = 0;
+    if (on < 0) { const char *e = getenv("FIFS_VSPOS"); on = !(e && e[0] == '0'); }
+    if (!on || s_dbg_period > 0) return 0;
+#define F(dw, lo, n) vfield(ins, dw, lo, n)
+    for (s = start; s < NV2A_VSH_SLOTS; s++) {
+        const uint32_t *ins = nv2a_vsh_slot(s);
+        const uint32_t mac = F(1, 21, 4), ilu = F(1, 25, 3), con = F(1, 13, 8), rel = F(3, 1, 1);
+        const uint32_t out = F(3, 11, 1) && !F(3, 3, 8) ? F(3, 12, 4) : 0;                                  // to oPos as an output
+        const uint32_t pm = (mac && F(3, 20, 4) == 12 ? F(3, 24, 4) : 0) | (F(3, 2, 1) ? 0 : out);         // its components written by the MAC
+        const uint32_t pi = (ilu && !mac && F(3, 20, 4) == 12 ? F(3, 16, 4) : 0) | (F(3, 2, 1) ? out : 0);  // and by the ILU
+        const uint32_t to = ilu ? mac ? 1u : F(3, 20, 4) : 0xFFu;                                           // the ILU's register
+        const int pa = F(2, 26, 2) == 1 && F(2, 28, 4) == 12 && !F(1, 8, 1) && F(1, 2, 6) == 0x06u;        // A is oPos.xyz_
+        if (mac == 2 && pm == 0xE && !pi && pa && !nmul && F(2, 11, 2) == 3 && con == 58 && !rel && !F(2, 25, 1) && F(2, 19, 6) == 0x06u) {
+            nmul++; mul = s;
+        } else if (mac == 4 && pm == 0xE && !pi && !ilu && pa && nmul && rcc != 0xFF && F(3, 28, 2) == 3 && con == 59 && !rel && !F(2, 10, 1)
+                   && F(2, 4, 6) == 0x06u && F(2, 11, 2) == 1 && F(2, 13, 4) == rcc && !F(2, 25, 1) && F(2, 17, 8) == 0) {
+            nmad++; mad = s;
+        } else {
+            if (nmul && (pm | pi)) return 0;
+            if (nmul)           // the position, read half way?
+                for (w = 0; w < 3; w++)
+                    if ((vsh_reads(ins) >> w & 1u) && vsh_src_mux(ins, w) == 1
+                        && (w == 0 ? F(2, 28, 4) : w == 1 ? F(2, 13, 4) : F(2, 0, 2) << 2 | F(3, 30, 2)) == 12 && !(w == 2 && ilu == 3 && mac != 3 && mac != 4))
+                        return 0;
+            // another value for the reciprocal's register, or another w after it
+            if (rcc != 0xFF && ((mac && mac != 13 && F(3, 20, 4) == rcc && (F(3, 24, 4) & 8u)) || (to == rcc && (F(3, 16, 4) & 8u)) || ((pm | pi) & 1u))) return 0;
+        }
+        // 1 / oPos.w to the x of a register
+        if (ilu == 3 && F(3, 28, 2) == 1 && (F(2, 0, 2) << 2 | F(3, 30, 2)) == 12 && F(2, 2, 8) == 0xFFu && !F(2, 10, 1) && (F(3, 16, 4) & 8u) && !((pm | pi) & 1u))
+            rcc = to;
+        end = s;
+        if (F(3, 0, 1)) break;
+    }
+#undef F
+    if (nmul != 1 || nmad != 1 || (mad != end && !gpu_vsame())) return 0;     // (what follows it neither reads nor writes the position)
+    *pmul = mul; *pmad = mad;
+    return 1;
+}
+
+static void vsh_end_text(Sb *b)
+{
+    sb_add(b, "  vec3 vps = vec3(u_vp.xy, u_vp.z*2.0); vec3 vpm = c[%d].xyz*vps; vec3 vpa = c[%d].xyz*vps - vec3(1.0);\n"
+              "  gl_Position = vec4(oPos.xyz*vpm + vpa*oPos.w, oPos.w);\n",
+           s_vsh_cfull ? 58 : s_vsh_cmap[58], s_vsh_cfull ? 59 : s_vsh_cmap[59]);
+}
+
+// fifastreet: the players' three programs -- one bone, four lights, a power for each -- are two thirds of a match's vertices, and
+// each power is a logarithm and an exponential. The powers the title gives are whole, 1 to 6: a few products, for the four lights
+// at once. When they are not (gpu_vsh_lit), the program as it is. The constants, K = 164 or 140: K-8 the view, K-4 the world,
+// K (0,1,2,3), K+1 the ambient, K+2 the powers, K+3 the directions, K+7 the colours, K+11 what one of them adds to the texture's
+// coordinates. FIFS_VSLIT=0: as before
+// s_vsh_lit_k: K when the program loaded is one of them, else 0; +1000: the one with K+11. VSH_LIT, in fog_key: the short form
+static uint32_t vsh_lit_find(uint32_t start)
+{
+    static int on = -1;
+    uint32_t s, lo = 192, h = 2166136261u, n = 0;
+    int w, pass;
+    if (on < 0) { const char *e = getenv("FIFS_VSLIT"); on = e ? atoi(e) : 1; }     // (2: with a line for each program)
+    if (!on || s_dbg_period > 0) return 0;
+    for (pass = 0; pass < 2; pass++)
+        for (s = start, n = 1; s < NV2A_VSH_SLOTS; s++, n++) {
+            const uint32_t *ins = nv2a_vsh_slot(s);
+            const unsigned rd = vsh_reads(ins);
+            uint32_t con = vfield(ins, 1, 13, 8), k;
+            int c = 0;
+            for (w = 0; w < 3; w++) if ((rd >> w & 1u) && vsh_src_mux(ins, w) == 3) c = 1;
+            c = c && !vfield(ins, 3, 1, 1) && con != 58 && con != 59;
+            if (!pass) { if (c && con < lo) lo = con; }
+            else                        // what it does, wherever its constants are
+                for (w = 0; w < 4; w++) {
+                    k = w == 1 ? (ins[1] & ~(0xFFu << 13)) | (c ? con - lo + 128u : con) << 13 : ins[w];
+                    h = (h ^ k) * 16777619u;
+                }
+            if (vfield(ins, 3, 0, 1)) break;
+        }
+    if (on == 2) fprintf(stderr, "[VSLIT] program of %u instructions, constants from %u: %08X\n", n, lo, h);
+    if (h == 0x9374681Cu && lo + 18 < 192) return lo + 8;
+    if (h == 0x56AEB189u && lo + 19 < 192) return lo + 8 + 1000;
+    return 0;
+}
+// Are this draw's powers whole numbers, 1 to 7, and the numbers in K the usual ones?
+static uint32_t gpu_vsh_lit(uint32_t gen, uint32_t start)
+{
+    static uint32_t seen = 0xFFFFFFFFu, at;
+    const float *c;
+    int i;
+    if (gen != seen || start != at) { seen = gen; at = start; s_vsh_lit_k = vsh_lit_find(start); }
+    if (!s_vsh_lit_k) return 0;
+    c = nv2a_vsh_constants() + (s_vsh_lit_k % 1000u) * 4;
+    if (c[0] != 0.0f || c[1] != 1.0f) return 0;
+    for (i = 8; i < 12; i++) if (!(c[i] > 0.99999f && c[i] < 7.00001f && fabsf(c[i] - (float)(int)(c[i] + 0.5f)) < 0.00001f)) return 0;
+    return VSH_LIT;
+}
+static void vsh_lit_body(Sb *b, uint32_t k)
+{
+    const int off = k >= 1000u;
+    k %= 1000u;
+    sb_add(b, "  areg = int(clamp(floor(V4.x+96.0+0.001), 0.0, 189.0));\n"
+              "  vec4 b0 = c[areg], b1 = c[areg + 1], b2 = c[areg + 2];\n"
+              "  R2 = vec4(dot(V0,b0), dot(V0,b1), dot(V0,b2), 1.0);\n"
+              "  vec3 n = vec3(dot(V3.xyz,b0.xyz), dot(V3.xyz,b1.xyz), dot(V3.xyz,b2.xyz));\n"
+              "  oPos = vec4(dot(R2,c[%u]), dot(R2,c[%u]), dot(R2,c[%u]), dot(R2,c[%u]));\n", k - 8, k - 7, k - 6, k - 5);
+    sb_add(b, "  n = vec3(dot(n,c[%u].xyz), dot(n,c[%u].xyz), dot(n,c[%u].xyz));\n"
+              "  n = n*inversesqrt(dot(n,n));\n", k - 4, k - 3, k - 2);
+    sb_add(b, "  vec4 l = max(vec4(dot(n,c[%u].xyz), dot(n,c[%u].xyz), dot(n,c[%u].xyz), dot(n,c[%u].xyz)), vec4(0.0));\n",
+           k + 3, k + 4, k + 5, k + 6);
+    // to a whole power, by its bits: p1, p2 and p4 are 0 or 1, the same for the whole draw
+    sb_add(b, "  vec4 pw = floor(c[%u]+vec4(0.5)); vec4 p4 = step(vec4(3.5), pw); pw = pw-p4*4.0; vec4 p2 = step(vec4(1.5), pw); vec4 p1 = pw-p2*2.0;\n"
+              "  vec4 n1 = vec4(1.0)-p1; vec4 n2 = vec4(1.0)-p2; vec4 n4 = vec4(1.0)-p4; vec4 q = l*l;\n"
+              "  l = (l*p1 + n1)*(q*p2 + n2)*(q*q*p4 + n4);\n", k + 2);
+    sb_add(b, "  oD0 = c[%u]*l.x + c[%u]*l.y + c[%u]*l.z + c[%u]*l.w + c[%u];\n"
+              "  oD1.xyz = oD0.www;\n", k + 7, k + 8, k + 9, k + 10, k + 1);
+    if (off) sb_add(b, "  oT0 = V1 + c[%u];\n", k + 11);
+    else sb_add(b, "  oT0 = V1;\n");
+}
+
+static void vsh_lit_text(Sb *b, size_t at, int vend)
+{
+    b->n = at; b->p[at] = 0;
+    vsh_lit_body(b, s_vsh_lit_k);
+    if (!vend) sb_add(b, "  R1.x = 1.0/oPos.w; oPos.xyz = oPos.xyz*c[58].xyz*R1.x + c[59].xyz;\n");
+}
+
+// Most programs end with "the alpha is this constant", and in a match the constant is 1: written as 1 the opaque ones go from three
+// instructions a pixel to two. The stages whose first constant is read for its alpha and has it at 255. Two cases a program, 1 or not,
+// whatever the values of a fade; and both are made at once, so that the other is there when it is asked for. While this one is still
+// compiling, the general one draws. FIFS_ALPHA1=0: always the general one
+static uint32_t ln_ones(const Nv2aCombiner *rc)
+{
+    const uint32_t flags = rc->control >> 8;
+    uint32_t n = rc->control & 0xFF, m = 0, s;
+    if (n > 8) n = 8;
+    for (s = 0; s < n; s++) {
+        const uint32_t c = rc->color_icw[s], a = rc->alpha_icw[s];
+        int i;
+        for (i = 0; i < 32; i += 8)
+            if ((c >> i & 0x1F) == 0x11 || (a >> i & 0x1F) == 0x11) m |= 1u << s;
+        if ((m >> s & 1) && rc->factor0[(flags & 0x010) ? s : 0] >> 24 != 0xFF) return 0;       // (all of them, or the general one)
+    }
+    return m && gpu_lean_ok(rc) ? m : 0;
+}
+static GpuProg *gpu_prog_a1(int use_rc, int cube_mask)
+{
+    static int on = -1;
+    const int made = s_nprogs;
+    GpuProg *p;
+    if (on < 0) { const char *e = getenv("FIFS_ALPHA1"); on = !(e && e[0] == '0'); }
+    s_a1 = on && use_rc ? ln_ones(&s_gpu.rc) : 0;
+    p = gpu_prog_for(use_rc, cube_mask);
+    if (s_a1) {
+        s_a1 = 0;
+        if (p->fs_job) p->fs = shc_take(GL_FRAGMENT_SHADER, &p->fs_job, 0);
+        if (p->fs_job || s_nprogs != made) {
+            GpuProg *q = gpu_prog_for(use_rc, cube_mask);
+            if (p->fs_job) p = q;
+        }
+    }
+    return p;
+}
+
+// fifastreet: the pairs of shaders a match draws with, linked while its stadium loads. An effect that comes up for the first time
+// had its two shaders read from the cache and linked there and then: 4 to 7 ms, a late frame. Every pair linked once a stadium has
+// been opened goes on a list (ux0:data/fifastreet/pairs.lst, one for all the stadiums, last used first), and the next runs link
+// the whole list behind the loading screen, PW_FRAME_US a frame and FIFS_PAIRS_MS (1000) in all. A shader goes by the hash of its
+// source as gpu_compile takes it, so each trimmed form and each form of a combiner is its own; what the list holds is hashes, and
+// one whose shader is not in vitaGL's cache is left out: nothing is compiled here. No list, or one that is not whole: as before.
+// FIFS_PAIRS=0: off
+#define PW_MAX 512
+#define PW_SHADERS 1024
+#define PW_VERSION 1u
+#define PW_FRAME_US 400000u       // (a loading screen gives only three or four frames, and each pair is about 37 ms on the console)
+#define PW_DRAWS 150u           /* a frame with more is the match's own */
+#define PW_IDLE 30u             /* runs with a match that did not use it, and it goes */
+typedef struct { uint64_t v, f, cv, cf; uint32_t idle, zero; } PwRec;                         // as in the file: hashes of the sources and of their Cg
+typedef struct { uint32_t magic, version, n, size; uint64_t sum; } PwHead;                    // "FS2P"
+typedef struct { uint64_t src, cg; GLuint id; int vs; } PwShader;
+static PwRec s_pw[PW_MAX];
+static struct { GLuint prog, vs, fs; GpuLocs *l; uint8_t state; } s_pw_at[PW_MAX];            // state: 0 not looked at, 1 linked here, 2 in use, 3 cannot be
+static PwShader s_pw_sh[PW_SHADERS];
+static int s_pw_n, s_pw_nsh, s_pw_taken = -1, s_pw_read, s_pw_dirty;
+static uint64_t s_pw_cg;                 // the Cg of the shader about to be made
+static char s_pw_name[16], s_pw_ask[16];
+static volatile int s_pw_asked;
+static uint32_t s_pw_t0, s_pw_new_at, s_pw_got, s_pw_late, s_pw_new;
+static struct { void *data; size_t n; } s_pw_out;
+static volatile int s_pw_out_ready;
+
+static int pw_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("FIFS_PAIRS");
+		on = !(e && e[0] == '0') && !getenv("RECOMP_SHC_FORCE");
+#if !defined(__vita__)
+		on = on && getenv("FIFS_PAIRS_FILE");
+#endif
+	}
+	return on;
+}
+static const char *pw_path(void)
+{
+	const char *e = getenv("FIFS_PAIRS_FILE");
+	return e ? e : "ux0:data/fifastreet/pairs.lst";
+}
+static uint64_t pw_hash(const void *p, size_t n)
+{
+#if defined(__vita__)
+	return VITAGL_XXH3_64bits(p, n);
+#else
+	const uint8_t *b = (const uint8_t *)p;
+	uint64_t h = 14695981039346656037ull;
+	while (n--) h = (h ^ *b++) * 1099511628211ull;
+	return h;
+#endif
+}
+static void pw_cg(const char *cg) { s_pw_cg = pw_on() && cg ? pw_hash(cg, strlen(cg)) : 0; }
+
+// A shader made anywhere: its source's hash beside its name
+static void pw_seen(GLenum type, const char *src, GLuint id)
+{
+	const uint64_t cg = s_pw_cg;
+	PwShader *s;
+	s_pw_cg = 0;
+	if (!pw_on() || !id || s_pw_nsh == PW_SHADERS) return;
+	s = &s_pw_sh[s_pw_nsh++];
+	s->src = pw_hash(src, strlen(src)); s->cg = cg; s->id = id; s->vs = type == GL_VERTEX_SHADER;
+#if !defined(__vita__)
+	{   // the PC has no cache of shaders: their sources in a folder beside the list stand for it
+		char path[512];
+		FILE *f;
+		s->cg = s->src;
+		if (s_pw_nsh == 1) { snprintf(path, sizeof(path), "%s.d", pw_path()); mkdir(path, 0777); }
+		snprintf(path, sizeof(path), "%s.d/%c%016llX", pw_path(), s->vs ? 'v' : 'f', (unsigned long long)s->src);
+		if (access(path, F_OK) && (f = fopen(path, "w"))) { fputs(src, f); fclose(f); }
+	}
+#endif
+}
+static const PwShader *pw_shader_of(uint64_t src, int vs)
+{
+	int i;
+	for (i = 0; i < s_pw_nsh; i++)
+		if (s_pw_sh[i].src == src && s_pw_sh[i].vs == vs) return &s_pw_sh[i];
+	return NULL;
+}
+static GLuint pw_shader(GLenum type, const char *src)
+{
+	const PwShader *s = pw_on() ? pw_shader_of(pw_hash(src, strlen(src)), type == GL_VERTEX_SHADER) : NULL;
+	return s ? s->id : 0;
+}
+static GLuint pw_compile(GLenum type, const char *src)
+{
+	GLuint s = pw_shader(type, src);
+	if (s) return s;
+#if defined(__vita__)
+	if (pw_on()) {
+		char *cg = gpu_glsl_to_cg_p(src, type == GL_VERTEX_SHADER, shc_half(type, src));
+		pw_cg(cg);          // (pw_seen takes it)
+		free(cg);
+	}
+#endif
+	return gpu_compile(type, src);
+}
+
+// A shader from the cache, or 0
+static GLuint pw_from_cache(uint64_t src, uint64_t cg, int vs)
+{
+	const PwShader *have = pw_shader_of(src, vs);
+	char path[512], *b;
+	GLuint s = 0;
+	GLint ok = 0;
+	long n;
+	FILE *f;
+	if (have) return have->id;
+	if (s_pw_nsh == PW_SHADERS) return 0;
+#if defined(__vita__)
+	snprintf(path, sizeof(path), "%s/%s/%02X/%llX.gxp", vgl_shader_cache_path, vs ? "v" : "f", (unsigned)(cg >> 56), (unsigned long long)cg);
+#else
+	snprintf(path, sizeof(path), "%s.d/%c%016llX", pw_path(), vs ? 'v' : 'f', (unsigned long long)cg);
+#endif
+	if (!(f = fopen(path, "rb"))) return 0;
+	fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+	b = n > 0 && n < 1 << 20 ? (char *)malloc((size_t)n + 1) : NULL;
+	if (b && fread(b, 1, (size_t)n, f) == (size_t)n) {
+		b[n] = 0;
+#if defined(__vita__)
+		{   // vitaGL's form: how many matrices, their indices, the program
+			uint32_t nmat;
+			memcpy(&nmat, b, 4);
+			if (nmat <= 16 && (long)(4 + 4 * nmat + 64) < n && !memcmp(b + 4 + 4 * nmat, "GXP", 4)) {
+				s = glCreateShader(vs ? GL_CG_VERTEX_SHADER_EXT : GL_CG_FRAGMENT_SHADER_EXT);
+				glShaderBinary(1, &s, 0, b, (GLsizei)n);
+				glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+			}
+		}
+#else
+		if (pw_hash(b, (size_t)n) == src) { s = gpu_compile_body(vs ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, b); ok = 1; }
+#endif
+	}
+	free(b);
+	fclose(f);
+	if (!ok) return 0;
+	s_pw_sh[s_pw_nsh].src = src; s_pw_sh[s_pw_nsh].cg = cg; s_pw_sh[s_pw_nsh].id = s; s_pw_sh[s_pw_nsh++].vs = vs;
+	return s;
+}
+
+static int pw_find(uint64_t v, uint64_t f)
+{
+	int i;
+	for (i = 0; i < s_pw_n; i++)
+		if (s_pw[i].v == v && s_pw[i].f == f) return i;
+	return -1;
+}
+
+// In place of gpu_link and gpu_get_locs for a pair the game draws with: the one made ready, or a new one, which goes on the list
+static GLuint pw_link(GLuint vs, GLuint fs)
+{
+	const PwShader *v = NULL, *f = NULL;
+	int i;
+	s_pw_taken = -1;
+	if (!pw_on()) return gpu_link(vs, fs);
+	for (i = 0; i < s_pw_nsh; i++) {
+		if (s_pw_sh[i].vs && s_pw_sh[i].id == vs) v = &s_pw_sh[i];
+		if (!s_pw_sh[i].vs && s_pw_sh[i].id == fs) f = &s_pw_sh[i];
+	}
+	i = v && f ? pw_find(v->src, f->src) : -1;
+	if (i >= 0) {
+		s_pw[i].idle = 0;
+		if (s_pw_at[i].state == 1 && s_pw_at[i].vs == vs && s_pw_at[i].fs == fs) {
+			s_pw_at[i].state = 2;
+			s_pw_taken = i;
+			s_pw_got++;
+			return s_pw_at[i].prog;
+		}
+		if (s_pw_at[i].state != 1) s_pw_at[i].state = 2;
+	} else if (v && f && v->cg && f->cg && s_pw_name[0] && s_pw_n < PW_MAX) {
+		PwRec *r = &s_pw[s_pw_n];
+		r->v = v->src; r->f = f->src; r->cv = v->cg; r->cf = f->cg;
+		r->idle = r->zero = 0;
+		s_pw_at[s_pw_n++].state = 2;
+		s_pw_dirty = 1;
+		s_pw_new_at = s_gpu_frame;
+		s_pw_new++;
+	}
+	if (s_pw_name[0]) s_pw_late++;
+	return gpu_link(vs, fs);
+}
+static void pw_locs(GLuint prog, GpuLocs *l)
+{
+	if (s_pw_taken < 0) { gpu_get_locs(prog, l); return; }
+	*l = *s_pw_at[s_pw_taken].l;
+	free(s_pw_at[s_pw_taken].l);
+	s_pw_at[s_pw_taken].l = NULL;
+	s_pw_taken = -1;
+}
+
+static void pw_load(void)
+{
+	PwHead h;
+	FILE *f = fopen(pw_path(), "rb");
+	int i;
+	s_pw_read = 1;
+	if (!f) { fprintf(stderr, "[PAIRS] no list yet (%s)\n", pw_path()); return; }
+	if (fread(&h, sizeof(h), 1, f) == 1 && h.magic == 0x50325346u && h.version == PW_VERSION && h.size == sizeof(PwRec) && h.n <= PW_MAX
+	    && fread(s_pw, sizeof(PwRec), h.n, f) == h.n && fgetc(f) == EOF && pw_hash(s_pw, h.n * sizeof(PwRec)) == h.sum) {
+		s_pw_n = (int)h.n;
+		for (i = 0; i < s_pw_n; i++) s_pw[i].idle++;
+	} else
+		fprintf(stderr, "[PAIRS] the list is not whole, or of another version: a new one\n");
+	fclose(f);
+}
+
+// The list as a file in memory, for the compiler thread to write (pw_write)
+static void pw_save(void)
+{
+	PwHead h = { 0x50325346u, PW_VERSION, 0, sizeof(PwRec), 0 };
+	PwRec *r;
+	uint8_t *b;
+	uint32_t idle;
+	int i;
+	if (__atomic_load_n(&s_pw_out_ready, __ATOMIC_ACQUIRE) || !(b = (uint8_t *)malloc(sizeof(h) + (size_t)s_pw_n * sizeof(PwRec)))) return;
+	r = (PwRec *)(b + sizeof(h));
+	for (idle = 0; idle < PW_IDLE; idle++)              // last used first
+		for (i = 0; i < s_pw_n; i++)
+			if (s_pw[i].idle == idle) r[h.n++] = s_pw[i];
+	h.sum = pw_hash(r, h.n * sizeof(PwRec));
+	memcpy(b, &h, sizeof(h));
+	s_pw_dirty = 0;
+	s_pw_out.data = b;
+	s_pw_out.n = sizeof(h) + h.n * sizeof(PwRec);
+	__atomic_store_n(&s_pw_out_ready, 1, __ATOMIC_RELEASE);
+#if defined(__vita__)
+	if (s_shc_up) shc_kick();
+#else
+	pw_write();
+#endif
+}
+static int pw_write(void)
+{
+	char tmp[300];
+	FILE *f;
+	int ok = 0;
+	if (!__atomic_load_n(&s_pw_out_ready, __ATOMIC_ACQUIRE)) return 0;
+	snprintf(tmp, sizeof(tmp), "%s.new", pw_path());
+	if ((f = fopen(tmp, "wb"))) {
+		ok = fwrite(s_pw_out.data, 1, s_pw_out.n, f) == s_pw_out.n;
+		ok &= !fclose(f);
+		if (ok) { remove(pw_path()); ok = !rename(tmp, pw_path()); }
+	}
+	if (!ok) fprintf(stderr, "[PAIRS] could not write %s\n", pw_path());
+	free(s_pw_out.data);
+	__atomic_store_n(&s_pw_out_ready, 0, __ATOMIC_RELEASE);
+	return 1;
+}
+
+// The title opens a stadium (another thread)
+static void pw_ask(const char *name)
+{
+	if (__atomic_load_n(&s_pw_asked, __ATOMIC_ACQUIRE)) return;
+	snprintf(s_pw_ask, sizeof(s_pw_ask), "%s", name);
+	__atomic_store_n(&s_pw_asked, 1, __ATOMIC_RELEASE);
+}
+
+// Once a frame
+static void pw_step(void)
+{
+	static uint32_t draws, begun, frames, us, made, there, missing;
+	static int phase, at;           // 0 nothing to do, 1 waiting for the frames of the loading screen, 2 linking
+	static uint32_t cap;
+	const uint32_t drawn = s_gpu_draws - draws;
+	uint64_t t0;
+	draws = s_gpu_draws;
+	if (!pw_on()) return;
+	if (__atomic_load_n(&s_pw_asked, __ATOMIC_ACQUIRE)) {
+		// (it opens it four times in a row)
+		if (strcmp(s_pw_name, s_pw_ask) || s_gpu_frame - begun > 600) {
+			if (!cap) { const char *e = getenv("FIFS_PAIRS_MS"); cap = (e ? (uint32_t)atoi(e) : 1600u) * 1000u + 1u; }
+			if (!s_pw_read) pw_load();
+			else if (s_pw_dirty) pw_save();
+			snprintf(s_pw_name, sizeof(s_pw_name), "%s", s_pw_ask);
+			begun = s_gpu_frame;
+			phase = 1;
+			at = 0;
+			frames = us = made = there = missing = 0;
+			s_pw_got = s_pw_late = s_pw_new = 0;
+		}
+		__atomic_store_n(&s_pw_asked, 0, __ATOMIC_RELEASE);
+	}
+	if (phase == 1) {
+		if (drawn < PW_DRAWS) phase = 2;
+		else if (s_gpu_frame - begun > 120) phase = 3;
+	}
+	if (phase == 2) {
+		t0 = gpu_now_us();
+		if (drawn < PW_DRAWS && at < s_pw_n && us < cap) frames++;
+		while (drawn < PW_DRAWS && at < s_pw_n && us < cap && gpu_now_us() - t0 < PW_FRAME_US) {
+			const uint64_t t1 = gpu_now_us();
+			const int i = at++;
+			if (s_pw_at[i].state) { there++; continue; }
+			s_pw_at[i].state = 3;
+			s_pw_at[i].vs = pw_from_cache(s_pw[i].v, s_pw[i].cv, 1);
+			s_pw_at[i].fs = s_pw_at[i].vs ? pw_from_cache(s_pw[i].f, s_pw[i].cf, 0) : 0;
+			if (s_pw_at[i].fs && (s_pw_at[i].l = (GpuLocs *)calloc(1, sizeof(GpuLocs)))) {
+				s_pw_at[i].prog = gpu_link(s_pw_at[i].vs, s_pw_at[i].fs);
+				gpu_get_locs(s_pw_at[i].prog, s_pw_at[i].l);
+				s_pw_at[i].state = 1;
+				made++;
+			} else
+				missing++;
+			us += (uint32_t)(gpu_now_us() - t1);
+		}
+		if (drawn >= PW_DRAWS || at >= s_pw_n || us >= cap) phase = 3;
+	}
+	if (phase == 3) {
+		phase = 4;
+		fprintf(stderr, "[PAIRS] %s: %u pairs of shaders linked ahead in %u ms (%u frames); %u were there, %u not in the cache, %d left; %d on the list\n",
+				s_pw_name, made, us / 1000, frames, there, missing, s_pw_n - at, s_pw_n);
+	}
+	// Ten seconds after the last new one, and a minute into the match
+	if (s_pw_dirty && s_gpu_frame - s_pw_new_at > 600) pw_save();
+	if (phase == 4 && s_gpu_frame - begun > 3600) {
+		phase = 0;
+		fprintf(stderr, "[PAIRS] %s: %u of the pairs linked ahead used so far, %u linked when drawn (%u new to the list)\n", s_pw_name, s_pw_got, s_pw_late, s_pw_new);
+		if (s_pw_got || s_pw_new) pw_save();
+	}
+}
+
+// ---- A target the title reads with the processor ----
+// FIFA Street 2 draws a created player into a texture and copies its pixels out of memory (the photograph of the career and the
+// squads). Ours stay in the chip: the game's thread asks for them here and waits, and the thread that reads the commands, once it has
+// none left, writes them where the title is going to look, in the surface's own format
+static volatile uint32_t s_back_surface;
+
+// (the game's thread) surface: the D3DSurface: +4 data, +0xC format, +0x10 size
+void nv2a_readback(uint32_t surface) {
+    if (!gpu_on())
+        return;
+    s_back_surface = surface;
+    __sync_synchronize();
+    for (int i = 0; s_back_surface && i < 5000; i++) {
+        struct timespec ts = { 0, 200000L };
+        nanosleep(&ts, NULL);
+    }
+    s_back_surface = 0;
+}
+
+static void gpu_readback(uint32_t surface) {
+    const uint32_t *s = (const uint32_t *)XBOX_HOSTPTR(surface);
+    const uint32_t va = dma_resolve(s[1] & 0x0FFFFFFFu), kind = s[3] >> 8 & 0xFF, size = s[4];
+    GpuRT *rt = gpu_rt_find(va);
+    const int swizzled = kind == 0x05 || kind == 0x06 || kind == 0x07, small = kind == 0x05 || kind == 0x11;
+    const int w = size ? (int)(size & 0xFFF) + 1 : 1 << (s[3] >> 20 & 15), h = size ? (int)(size >> 12 & 0xFFF) + 1 : 1 << (s[3] >> 24 & 15);
+    const uint32_t bytes = small ? 2 : 4, pitch = size && !swizzled ? ((size >> 24) + 1) * 64 : (uint32_t)w * bytes;
+    fprintf(stderr, "[BACK] surface %08X at %08X: %dx%d kind %02X pitch %u, target %dx%d\n", surface, va, w, h, kind, pitch, rt ? rt->w : 0, rt ? rt->h : 0);
+    if (!rt || !(swizzled || small || kind == 0x12 || kind == 0x1E) || w > 2048 || h > 2048)
+        return;
+    const int rw = rt->cw ? rt->cw : rt->tw ? rt->tw : rt->w, rh = rt->ch ? rt->ch : rt->th ? rt->th : rt->h;
+    uint8_t *px = (uint8_t *)malloc((size_t)rw * rh * 4), *to = (uint8_t *)XBOX_HOSTPTR(va);
+    if (!px)
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, rt->fbo);
+    s_cur_fbo = rt->fbo;
+    glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            // The mean of what falls in the pixel, when the target is drawn larger or smaller than the title thinks
+            const int x0 = x * rw / w, y0 = y * rh / h, x1 = (x + 1) * rw / w > x0 ? (x + 1) * rw / w : x0 + 1, y1 = (y + 1) * rh / h > y0 ? (y + 1) * rh / h : y0 + 1;
+            uint32_t sum[4] = {0}, n = 0, at = 0;
+            for (int j = y0; j < y1; j++)
+                for (int i = x0; i < x1; i++, n++)
+                    for (int c = 0; c < 4; c++)
+                        sum[c] += px[((size_t)j * rw + i) * 4 + c];
+            for (int c = 0; c < 4; c++)
+                sum[c] /= n;
+            if (swizzled) {
+                for (int bit = 0, out = 0; 1 << bit < w || 1 << bit < h; bit++) {
+                    if (1 << bit < w)
+                        at |= (uint32_t)(x >> bit & 1) << out++;
+                    if (1 << bit < h)
+                        at |= (uint32_t)(y >> bit & 1) << out++;
+                }
+                at *= bytes;
+            } else
+                at = (uint32_t)y * pitch + (uint32_t)x * bytes;
+            if (small) {
+                const uint16_t v = (uint16_t)(sum[0] >> 3 << 11 | sum[1] >> 2 << 5 | sum[2] >> 3);
+                memcpy(to + at, &v, 2);
+            } else {
+                const uint32_t v = sum[3] << 24 | sum[0] << 16 | sum[1] << 8 | sum[2];
+                memcpy(to + at, &v, 4);
+            }
+        }
+    free(px);
+}
+
+// (the thread that reads the commands, with none left)
+void nv2a_readback_poll(void) {
+    const uint32_t surface = s_back_surface;
+    if (__builtin_expect(!surface, 1))
+        return;
+    gpu_readback(surface);
+    __sync_synchronize();
+    s_back_surface = 0;
 }

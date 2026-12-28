@@ -132,7 +132,7 @@ int glq_running(void) { return s_running; }
 
 /* Wait (spinning briefly, then sleeping on the GL thread's progress) until
  * cond() holds. */
-static void q_publish(void);
+static void q_publish(void); static void q_publish_draw(void); static int texq_names(GLsizei n, GLuint *ids); static void texq_report(void); static int texq_image(GLenum target, GLint level, GLenum ifmt, GLsizei w, GLsizei h, GLenum format, GLenum type, uint32_t bytes, const void *data);
 static void cons_drain(void);
 static void fg_release(void);
 static int cond_room(void);
@@ -479,7 +479,7 @@ void glq_DrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count,
     if (iw) { memcpy(&q[8], idx, (size_t)count * type_bytes(type)); s_n_bytes += iw * 4; }
     if (cw) cli_fill(&q[8 + iw], clo, cbytes);
     q_end(n);
-    q_publish();
+    q_publish_draw();
 }
 void glq_DrawArrays(GLenum mode, GLint first, GLsizei count)
 {
@@ -493,7 +493,7 @@ void glq_DrawArrays(GLenum mode, GLint first, GLsizei count)
     q[1] = mode; q[2] = (uint32_t)first; q[3] = (uint32_t)count; q[4] = cw;
     if (cw) cli_fill(&q[5], clo, cbytes);
     q_end(n);
-    q_publish();
+    q_publish_draw();
 }
 void glq_Clear(GLbitfield m) { DIRECT_IF_OFF(glClear(m)) REC1(Q_CLEAR, m); q_publish(); }
 void glq_ClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { DIRECT_IF_OFF(glClearColor(r, g, b, a)) REC4(Q_CLEARCOLOR, fbits(r), fbits(g), fbits(b), fbits(a)); }
@@ -506,7 +506,7 @@ void glq_BlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { DIRECT_IF_OFF(
 /* ---- frame generation, producer side (nv2a_glq_fg.inc has the rest) ---- */
 static int s_fg_mode = -1;             /* RECOMP_FG */
 static volatile int s_fg_engaged;      /* (written by the executor's governor, read at frame starts) */
-static volatile int s_fg_user = 1;     /* the player's setting: frame interpolation on/off */
+static volatile int s_fg_user = 0;     /* the player's setting: frame interpolation on/off */ // fifastreet: off, the game runs at 60: it never doubled a frame, and noted every record and copied ~500 KB of uniforms a frame to be able to. FIFS_FG=1: on
 static uint8_t s_fg_fclass[4096];      /* FBO id -> 1 screen-sized, 2 small, 0 not known */
 static GLuint s_p_newfbo[16];          /* framebuffers made since the last swap (their attachments are new) */
 static uint32_t s_p_nnewfbo;
@@ -990,7 +990,7 @@ void glq_report(double secs, uint32_t frames)
         memset(vgl_dah2_ds_stats, 0, sizeof vgl_dah2_ds_stats);
     }
 #endif
-    fg_report(secs, frames);
+    fg_report(secs, frames); texq_report();
 }
 
 #if !defined(GLQ_TEST)
@@ -1009,10 +1009,10 @@ static int fg_defer(uint32_t kind, GLsizei n, const GLuint *ids)
     q_end(3 + (uint32_t)n);
     return 1;
 }
-void glqs_GenTextures(GLsizei n, GLuint *textures) { glq_sync(); glGenTextures(n, textures); }
+void glqs_GenTextures(GLsizei n, GLuint *textures) { if (texq_names(n, textures)) return; glq_sync(); glGenTextures(n, textures); }
 void glqs_DeleteTextures(GLsizei n, const GLuint *textures) { if (fg_defer(0, n, textures)) return; glq_sync(); glDeleteTextures(n, textures); }
-void glqs_TexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) { glq_sync(); glTexImage2D(target, level, internalFormat, width, height, border, format, type, data); }
-void glqs_CompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) { glq_sync(); glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data); }
+void glqs_TexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) { if (!border && format == GL_RGBA && type == GL_UNSIGNED_BYTE && texq_image(target, level, (GLenum)internalFormat, width, height, format, type, (uint32_t)width * (uint32_t)height * 4u, data)) return; glq_sync(); glTexImage2D(target, level, internalFormat, width, height, border, format, type, data); }
+void glqs_CompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) { if (!border && data && texq_image(target, level, internalformat, width, height, 0, 0, (uint32_t)imageSize, data)) return; glq_sync(); glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data); }
 void glqs_GenBuffers(GLsizei n, GLuint *buffers) { glq_sync(); glGenBuffers(n, buffers); }
 void glqs_DeleteBuffers(GLsizei n, const GLuint *gl_buffers) { if (fg_defer(1, n, gl_buffers)) return; glq_sync(); glDeleteBuffers(n, gl_buffers); }
 void * glqs_MapBuffer(GLenum target, GLbitfield access) { fg_dirty(FGD_MAP); glq_sync(); return glMapBuffer(target, access); }
@@ -1060,3 +1060,127 @@ void glqs_Finish(void) { glq_sync(); glFinish(); }
 void * glqs_vglAlloc(uint32_t size, vglMemType type) { glq_sync(); return vglAlloc(size, type); }
 #endif
 #endif
+
+// fifastreet: the draws go out four at a time (FIFS_GLQ_PUB=<draws>, 1: each on its own). Each handing over is a barrier and a cache line
+// that changes cores here, and two readings of the clock and another line on the GL thread, which is behind this one nearly always.
+// Whatever waits, the clears and the swap hand over what there is, as before
+static void q_publish_draw(void)
+{
+	static uint32_t every, n;
+	if (__builtin_expect(!every, 0)) {
+		const char *e = getenv("FIFS_GLQ_PUB");
+		const int v = e ? atoi(e) : 4;
+		every = v > 0 ? (uint32_t)v : 1u;
+	}
+	if (s_inline || ++n >= every) {
+		n = 0;
+		q_publish();
+	}
+}
+
+// fifastreet: a texture that is new in the middle of a match does not wait for the GL thread. Making its name and uploading it each
+// waited until everything queued had been made, up to 12 ms for a picture of 50 us. Names come from two boxes of 64 that the GL
+// thread fills; an upload is a record like any other (Q_CALL, so frame generation does not make it twice), in its place among the
+// draws: those before it still see the old picture. Up to 64 KB the texels travel in the queue; above, in a copy that the GL
+// thread frees, FIFS_TEXQ_KB (4096) of them on their way at most. What does not fit, and the films, wait as before.
+// FIFS_TEXQ=0: everything as before
+#define TEXQ_NAMES 64
+#define TEXQ_INLINE (64u << 10)
+typedef struct { uint32_t target, level, ifmt, w, h, format, type, bytes, where; void *copy; } TexqImage;   // where: 0 no texels, 1 behind this, 2 in copy
+#define TEXQ_WORDS ((uint32_t)(sizeof(TexqImage) + 3u) / 4u)
+static GLuint s_tq_ids[2][TEXQ_NAMES];
+static volatile uint32_t s_tq_full[2], s_tq_flying;
+static uint32_t s_tq_left, s_tq_box, s_tq_cap;
+static uint32_t s_tq_n, s_tq_kb, s_tq_waits, s_tq_names, s_tq_name_waits;
+
+static int texq_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("FIFS_TEXQ"), *k = getenv("FIFS_TEXQ_KB");
+		on = !(e && e[0] == '0');
+		s_tq_cap = (uint32_t)(k ? atoi(k) : 4096) << 10;
+	}
+	return on && s_running;
+}
+
+static void texq_fill(void *box)
+{
+	const uint32_t b = (uint32_t)((GLuint (*)[TEXQ_NAMES])box - s_tq_ids);
+	glGenTextures(TEXQ_NAMES, s_tq_ids[b]);
+	st_rel(&s_tq_full[b], 1);
+}
+
+static int texq_names(GLsizei n, GLuint *ids)
+{
+	if (n != 1 || !texq_on()) return 0;
+	if (!s_tq_left) {
+		const uint32_t next = s_tq_box ^ 1u;
+		if (!ld_acq(&s_tq_full[next])) {
+			s_tq_name_waits++;
+			glq_sync();
+			if (!ld_acq(&s_tq_full[next])) texq_fill(s_tq_ids[next]);     // (the first time)
+		}
+		s_tq_full[s_tq_box] = 0;
+		glq_call(texq_fill, s_tq_ids[s_tq_box]);
+		s_tq_box = next;
+		s_tq_left = TEXQ_NAMES;
+	}
+	*ids = s_tq_ids[s_tq_box][TEXQ_NAMES - s_tq_left--];
+	s_tq_names++;
+	return 1;
+}
+
+static void texq_make(void *arg)
+{
+	const TexqImage *t = (const TexqImage *)arg;
+	const void *data = t->where == 0 ? NULL : t->where == 1 ? (const void *)((const uint32_t *)arg + TEXQ_WORDS) : t->copy;
+	if (t->format) glTexImage2D(t->target, (GLint)t->level, (GLint)t->ifmt, (GLsizei)t->w, (GLsizei)t->h, 0, t->format, t->type, data);
+	else glCompressedTexImage2D(t->target, (GLint)t->level, t->ifmt, (GLsizei)t->w, (GLsizei)t->h, 0, (GLsizei)t->bytes, data);
+	if (t->where == 2) {
+		free(t->copy);
+		__atomic_fetch_sub(&s_tq_flying, t->bytes, __ATOMIC_RELEASE);
+	}
+}
+
+static int texq_image(GLenum target, GLint level, GLenum ifmt, GLsizei w, GLsizei h, GLenum format, GLenum type, uint32_t bytes, const void *data)
+{
+	TexqImage t;
+	uint32_t *q, n;
+	if (!texq_on()) return 0;
+	memset(&t, 0, sizeof(t));
+	t.target = target; t.level = (uint32_t)level; t.ifmt = ifmt; t.w = (uint32_t)w; t.h = (uint32_t)h;
+	t.format = format; t.type = type; t.bytes = bytes;
+	t.where = !data ? 0 : bytes <= TEXQ_INLINE ? 1 : 2;
+	if (t.where == 2) {
+		if (ifmt == 0x18E78 /* a film's frame */ || ld_acq(&s_tq_flying) + bytes > s_tq_cap || !(t.copy = malloc(bytes))) {
+			s_tq_waits++;
+			return 0;
+		}
+		memcpy(t.copy, data, bytes);
+		__atomic_fetch_add(&s_tq_flying, bytes, __ATOMIC_RELAXED);
+	}
+	n = 4 + TEXQ_WORDS + (t.where == 1 ? (bytes + 3u) / 4u : 0);      // (a word more, for the pointer in it on a PC)
+	q = q_begin(n);
+	q[0] = Q_CALL | (n << 8);
+	q[1] = (uint32_t)(uintptr_t)texq_make;
+	{
+		uint32_t *at = q + 3;
+		if ((uintptr_t)at & (sizeof(void *) - 1u)) at++;
+		q[2] = (uint32_t)(uintptr_t)at;
+		memcpy(at, &t, sizeof(t));
+		if (t.where == 1) memcpy(at + TEXQ_WORDS, data, bytes);
+	}
+	q_end(n);
+	s_tq_n++;
+	if (data) s_tq_kb += (bytes + 1023u) >> 10;
+	return 1;
+}
+
+static void texq_report(void)
+{
+	if (s_tq_n || s_tq_waits || s_tq_name_waits)
+		fprintf(stderr, "[FPS]   textures: %u uploads queued (%u KB), %u waited; %u new names, %u waits for them\n",
+				s_tq_n, s_tq_kb, s_tq_waits, s_tq_names, s_tq_name_waits);
+	s_tq_n = s_tq_kb = s_tq_waits = s_tq_names = s_tq_name_waits = 0;
+}

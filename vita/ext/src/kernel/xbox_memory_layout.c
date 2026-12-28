@@ -1148,7 +1148,30 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             struct timespec ts = { 0, 250000L };
             nanosleep(&ts, NULL);
         } else {
+#if defined(__vita__)
+            /* fifastreet: Sleep(0) is sched_yield, and vitasdk's sleeps a whole millisecond (1.1-1.5 measured): it was slept after every
+             * stretch of commands, five to seven times a frame, with more of them often there already. Now it goes straight on if there
+             * are more, looks for a moment if not, and then naps for a tenth. FIFS_READER_NAP=1: as before */
+            extern int sceKernelDelayThread(unsigned int us);
+            static int naps = -1;
+            volatile uint32_t *more = (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+            const uint32_t done = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+            if (naps < 0) {
+                const char *e = getenv("FIFS_READER_NAP");
+                naps = e && e[0] == '1';
+            }
+            if (naps)
+                Sleep(0);
+            else {
+                int looks = 0;
+                while (*more == done && ++looks < 2000)
+                    ;
+                if (*more == done)
+                    sceKernelDelayThread(100);
+            }
+#else
             Sleep(0);
+#endif
         }
     }
     return 0;

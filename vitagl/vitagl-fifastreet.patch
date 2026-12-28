@@ -461,7 +461,38 @@
  			SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
  			DISPLAY_WIDTH,
  			DISPLAY_HEIGHT,
-@@ -579,6 +651,80 @@
+@@ -483,15 +555,19 @@
+ 	}
+ }
+ 
++// fifastreet: one framebuffer object that takes a single sample while the rest have those of vglInit (set before its texture is attached)
++void *vgl_one_sample_fb;
++
+ void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil) {
++	const SceGxmMultisampleMode samples = active_write_fb && surface == &active_write_fb->depthbuffer ? vgl_fb_samples(active_write_fb) : msaa_mode;
+ 	// Calculating sizes for depth and stencil surfaces
+ 	unsigned int depth_stencil_width = VGL_ALIGN(w, SCE_GXM_TILE_SIZEX);
+ #ifndef DEPTH_STENCIL_HACK
+ 	unsigned int depth_stencil_height = VGL_ALIGN(h, SCE_GXM_TILE_SIZEY);
+ 	unsigned int depth_stencil_samples = depth_stencil_width * depth_stencil_height;
+-	if (msaa_mode == SCE_GXM_MULTISAMPLE_2X)
++	if (samples == SCE_GXM_MULTISAMPLE_2X)
+ 		depth_stencil_samples *= 2;
+-	else if (msaa_mode == SCE_GXM_MULTISAMPLE_4X)
++	else if (samples == SCE_GXM_MULTISAMPLE_4X)
+ 		depth_stencil_samples *= 4;
+ 
+ 	// Allocating depth surface
+@@ -512,7 +588,7 @@
+ 	vglDepthStencilSurfaceInit(surface,
+ 		has_stencil ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
+ 		SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR,
+-		msaa_mode == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
++		samples == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
+ #ifdef DEPTH_STENCIL_HACK
+ 		// Vita's GPU can run without actual depth/stencil memory as far as no partial rendering is hit
+ 		NULL, NULL);
+@@ -579,6 +655,84 @@
  		sceDisplayWaitVblankStartMulti(vsync_interval);
  }
  
@@ -500,7 +531,11 @@
 +		vgl_dah2_fresh_clear = 0;
 +		return;
 +	}
-+	if (display) {
++	// fifastreet: a target the title gave no depth to draws with one of vitaGL's own, without stencil, which nothing reads: the glow's three small ones
++	// loaded and stored it, 2 MB a frame. FIFS_SMALLDS=0: as before
++	static int small = -1;
++	if (small < 0) { const char *e = getenv("FIFS_SMALLDS"); small = !(e && e[0] == '0'); }
++	if (display || (small && !ds->stencilData)) {
 +		load = store = 0;
 +	} else {
 +		for (i = 0; i < 16; i++) {
@@ -542,15 +577,15 @@
  void scene_reset(void) {
  	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
  		scene_not_flushed = GL_TRUE;
-@@ -587,6 +733,7 @@
+@@ -587,6 +741,7 @@
  		needs_scene_reset = GL_FALSE;
  		in_use_framebuffer = active_write_fb;
  		is_fbo_float = in_use_framebuffer ? in_use_framebuffer->is_float : GL_FALSE;
-+		vgl_msaa_now = in_use_framebuffer ? msaa_mode : vgl_display_samples();
++		vgl_msaa_now = in_use_framebuffer ? vgl_fb_samples(in_use_framebuffer) : vgl_display_samples();
  
  		// Ending drawing scene
  		if (needs_end_scene) {
-@@ -622,6 +769,7 @@
+@@ -622,6 +777,7 @@
  				shared_fb_info.vsync = vsync_interval;
  				gxm_back_buffer_index = (shared_fb_info.index + 1) % 2;
  			}
@@ -558,16 +593,16 @@
  			int r = sceGxmBeginScene(gxm_context, 0, gxm_render_target,
  				NULL, NULL,
  				gxm_sync_objects[gxm_back_buffer_index],
-@@ -650,7 +798,7 @@
+@@ -650,7 +806,7 @@
  #ifdef HAVE_SHARED_RENDERTARGETS
  				active_write_fb->target = (SceGxmRenderTarget *)get_free_render_target(active_write_fb->width, active_write_fb->height);
  #else
 -				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, gxm_fbo_rt_size);
-+				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, gxm_fbo_rt_size, msaa_mode);
++				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, gxm_fbo_rt_size, vgl_fb_samples(active_write_fb));
  #ifdef LOG_ERRORS
  				if (r) {
  					vgl_log("%s:%d Failed to create a rendertarget of size %dx%d for framebuffer 0x%08X (%s).\n", __FILE__, __LINE__, active_write_fb->width, active_write_fb->height, active_write_fb, get_gxm_error_literal(r));
-@@ -672,8 +820,10 @@
+@@ -672,8 +828,10 @@
  #ifdef RECYCLE_RENDERTARGETS
  			fbo_rt->last_frame = vgl_framecount;
  #endif
@@ -578,17 +613,29 @@
  			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
  #endif
  					NULL, NULL, NULL,
-@@ -761,6 +911,9 @@
+@@ -761,6 +919,21 @@
  	gxm_display_buffer_count = count;
  }
  
 +/* dah2: where vglSwapBuffers' time goes (us, summed; the port reads and clears them): 0 scene end,
 + * 1 display queue entry (waits while the queue is full), 2 garbage collector hand-off, 3 swaps */
 +uint32_t vgl_dah2_swap_us[4];
++// fifastreet: FIFS_GRAB, looked for outside the GL thread: with the memory card busy that one question took 50 to 180 ms, and the frame waited
++static volatile int grab_asked;
++static int grab_watch(SceSize n, void *arg) {
++	for (;;) {
++		SceIoStat st;
++		sceKernelDelayThread(500000);
++		if (!grab_asked && sceIoGetstat("ux0:data/fifastreet/grab.now", &st) >= 0)
++			grab_asked = 1;
++	}
++	return 0;
++}
++
  void vglSwapBuffers(GLboolean has_commondialog) {
  	THREAD_SAFE()
  
-@@ -817,6 +970,10 @@
+@@ -817,6 +990,10 @@
  	vgl_circular_idx = vgl_framecount % gxm_display_buffer_count;
  	circular_data_pool_ptr[vgl_circular_idx] = circular_data_pool[vgl_circular_idx];
  #endif
@@ -599,7 +646,7 @@
  
  	// Marking uniform values as dirty at each frame end just to be safe
  	dirty_frag_unifs = 0xFFFFFFFF;
-@@ -825,8 +982,30 @@
+@@ -825,8 +1002,36 @@
  	dirty_shader_vert_unifs = GL_TRUE;
  	needs_end_scene = GL_FALSE;
  
@@ -611,10 +658,15 @@
 +	{	// fifastreet: FIFS_GRAB=1 -- when ux0:data/fifastreet/grab.now appears, the frame about to be shown is written without
 +		// loss to ux0:data/fifastreet/grab.raw (the display buffer as it is: DISPLAY_STRIDE x DISPLAY_HEIGHT, RGBA) and grab.now removed
 +		static int on = -1;
-+		if (on < 0) on = getenv("FIFS_GRAB") != NULL;
-+		if (on && vgl_framecount % 30 == 0 && !system_app_mode) {
-+			SceIoStat st;
-+			if (sceIoGetstat("ux0:data/fifastreet/grab.now", &st) >= 0) {
++		if (on < 0) {
++			on = getenv("FIFS_GRAB") != NULL;
++			if (on) {
++				SceUID w = sceKernelCreateThread("grab_watch", grab_watch, 180, 0x1000, 0, 0x10000, NULL);
++				if (w >= 0) sceKernelStartThread(w, 0, NULL);
++			}
++		}
++		if (on && grab_asked && !system_app_mode) {
++			{
 +				sceGxmFinish(gxm_context);
 +				SceUID f = sceIoOpen("ux0:data/fifastreet/grab.tmp", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
 +				if (f >= 0) {
@@ -624,13 +676,14 @@
 +					sceIoRename("ux0:data/fifastreet/grab.tmp", "ux0:data/fifastreet/grab.raw");
 +				}
 +				sceIoRemove("ux0:data/fifastreet/grab.now");
++				grab_asked = 0;
 +			}
 +		}
 +	}
  
  	if (vgl_has_cdlg_support && has_commondialog) {
  		// Performing commondialog update
-@@ -941,10 +1120,19 @@
+@@ -941,10 +1146,19 @@
  #endif
  		struct display_queue_callback_data queue_cb_data;
  		queue_cb_data.addr = gxm_color_surfaces_addr[gxm_back_buffer_index];
@@ -650,7 +703,7 @@
  #ifdef HAVE_PROFILING
  		gpu_stall_cnt += sceKernelGetProcessTimeLow() - tick;
  #endif
-@@ -981,8 +1169,10 @@
+@@ -981,8 +1195,10 @@
  #ifdef HAVE_SINGLE_THREADED_GC
  	garbage_collector(0, NULL);
  #else
@@ -661,7 +714,7 @@
  #endif
  }
  
-@@ -998,6 +1188,14 @@
+@@ -998,6 +1214,14 @@
  	}
  }
  
@@ -731,18 +784,20 @@
  
  #ifdef HAVE_SOFTFP_ABI
  extern __attribute__((naked)) void sceGxmSetViewport_sfp(SceGxmContext *context, float xOffset, float xScale, float yOffset, float yScale, float zOffset, float zScale);
-@@ -862,6 +862,10 @@
+@@ -862,6 +862,12 @@
  extern void *frag_uniforms;
  extern void *vert_uniforms;
  extern SceGxmMultisampleMode msaa_mode;
 +extern int vgl_display_msaa;
++extern void *vgl_one_sample_fb;       // fifastreet (gxm.c)
++#define vgl_fb_samples(fb) ((void *)(fb) == vgl_one_sample_fb ? SCE_GXM_MULTISAMPLE_NONE : msaa_mode)
 +extern SceGxmMultisampleMode vgl_msaa_now;
 +#define vgl_display_samples() (vgl_display_msaa < 0 ? msaa_mode : (SceGxmMultisampleMode)vgl_display_msaa)
 +#define vgl_target_kind() (is_fbo_float | vgl_msaa_now << 1) // what a patched fragment program depends on
  extern void *gxm_color_surfaces_addr[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces memblock starting addresses
  extern SceGxmColorSurface gxm_color_surfaces[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces
  extern unsigned int gxm_back_buffer_index; // Display back buffer id
-@@ -1380,6 +1384,9 @@
+@@ -1380,6 +1386,9 @@
  			if (fb->depthbuffer_ptr) {
  #ifndef DEPTH_STENCIL_HACK
  				mark_as_dirty(fb->depthbuffer_ptr->depthData);
@@ -752,6 +807,15 @@
  #endif
  				fb->depthbuffer_ptr = NULL;
  				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+@@ -1395,7 +1404,7 @@
+ 
+ 		// Allocating colorbuffer
+ 		sceGxmColorSurfaceInit(&fb->colorbuffer, get_color_from_texture(fmt), SCE_GXM_COLOR_SURFACE_LINEAR,
+-			msaa_mode == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
++			vgl_fb_samples(fb) == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
+ 			fb->is_float ? SCE_GXM_OUTPUT_REGISTER_SIZE_64BIT : SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+ 			fb->width, fb->height, VGL_ALIGN(fb->width, 8), fb->data);
+ 		
 --- a/source/textures.c
 +++ b/source/textures.c
 @@ -1494,6 +1494,10 @@

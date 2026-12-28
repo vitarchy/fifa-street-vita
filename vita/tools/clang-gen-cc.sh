@@ -27,8 +27,9 @@ args=()
 while (($#)); do
   case "$1" in
     -D*|-I*|-c|-MD|-MMD) args+=("$1") ;;
-    -o|-MT|-MF|-MQ|-isystem) args+=("$1" "$2"); shift ;;
-    *.c) args+=("$1") ;;
+    -o|-MF) args+=("$1" "$(realpath -m "$2")"); shift ;;
+    -MT|-MQ|-isystem) args+=("$1" "$2"); shift ;;
+    *.c) dir=${1%/*}; args+=("${1##*/}") ;;
     *) ;;
   esac
   shift
@@ -48,4 +49,7 @@ elif [[ -n "$DAH2_CLANG_PROFILE" ]]; then
   flags+=("-fprofile-instr-use=$DAH2_CLANG_PROFILE" -mllvm -pgso=false -Wno-profile-instr-unprofiled
           -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
 fi
+# From the file's own folder: LLVM names the copies of a static function by the path it is given, and the linker sorts them by name.
+# So the program is the same one wherever it is built
+cd "$dir"
 exec "$CL" "${flags[@]}" ${DAH2_CLANG_EXTRA} "${args[@]}"

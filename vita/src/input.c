@@ -37,6 +37,26 @@ static int16_t stick(uint8_t v, int invert) {
 	return d > 32767 ? 32767 : d;
 }
 
+// In the menus the d-pad and the left stick move the same row, and a stick resting off its centre would take it back every time. Once
+// the d-pad is used, a stick that is away does not count until somebody moves it
+static void menu_stick(Gamepad *p, const SceCtrlData *c) {
+	static int resting, x, y;
+	const int away = p->lx || p->ly;
+	if (MEM32(0x2C4210) != 2 || !away) {	// (2: in the menus, not in a match)
+		resting = 0;
+		return;
+	}
+	if ((p->buttons & 0x0F) && !resting) {
+		resting = 1;
+		x = c->lx;
+		y = c->ly;
+	}
+	if (resting && abs(c->lx - x) < 24 && abs(c->ly - y) < 24)
+		p->lx = p->ly = 0;
+	else
+		resting = 0;
+}
+
 // Rear touch, left and right halves: White and Black. Each look takes 45 us, so the game's thread does not wait for it
 static volatile uint8_t touched[2];
 static int touch_thread(SceSize size, void *arguments) {
@@ -65,7 +85,7 @@ static void read_pad(Gamepad *p) {
 		{ SCE_CTRL_LTRIGGER, XB_LT }, { SCE_CTRL_RTRIGGER, XB_RT },
 	};
 	static int ready;
-	SceCtrlData c = { 0 };
+	static SceCtrlData c = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
 	if (!ready) {
 		sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 		sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
@@ -75,7 +95,11 @@ static void read_pad(Gamepad *p) {
 		ready = 1;
 	}
 	memset(p, 0, sizeof(*p));
-	int got = sceCtrlPeekBufferPositive(0, &c, 1);
+	// (a look that fails leaves the last one: all zeros would be both sticks pushed to a corner)
+	SceCtrlData look;
+	int got = sceCtrlPeekBufferPositive(0, &look, 1);
+	if (got > 0)
+		c = look;
 	{	// FIFS_PADLOG=1: every change of the buttons as the console gives them
 		static int on = -1;
 		static uint32_t last;
@@ -96,6 +120,7 @@ static void read_pad(Gamepad *p) {
 	p->ly = stick(c.ly, 1);
 	p->rx = stick(c.rx, 0);
 	p->ry = stick(c.ry, 1);
+	menu_stick(p, &c);
 	p->analog[XB_WHITE] = touched[0];
 	p->analog[XB_BLACK] = touched[1];
 }

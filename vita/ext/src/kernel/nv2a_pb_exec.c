@@ -276,6 +276,7 @@ static struct {
     uint16_t   imm_used;                /* attributes written since BEGIN */
     uint32_t   imm_count;
     int        inline_active;
+    uint32_t   shade_mode;              // fifastreet: SET_SHADE_MODE: 0x1D00 flat, anything else smooth
     uint32_t   draws, verts, nonzero_draws;
     float      min_x, max_x, min_y, max_y;
     uint32_t color_offset, color_base, pitch, format;
@@ -2732,6 +2733,65 @@ static void draw_primitive(void)
  * float and D3DCOLOR formats every inline batch actually uses; a packed
  * sub-dword attribute would need the unpadded layout.
  */
+// fifastreet: flat shading. The chip takes the colours of a primitive from its last vertex, and the title writes them only there (the glow,
+// the blur of the replays): smoothed from the other three corners' 0 they came out nearly black. The renderer has no flat mode, so
+// the last vertex's colours are given to the rest. FIFS_FLAT=0: as before
+static void flat_colours(uint32_t count)
+{
+    static int on = -1;
+    static uint32_t told;
+    const uint32_t each = s_gpu.prim == 8 ? 4 : s_gpu.prim == 5 ? 3 : 0;      // quads, triangles
+    uint32_t a, i, k;
+    int differ = 0;
+    if (s_gpu.shade_mode != 0x1D00u) return;
+    if (on < 0) { const char *e = getenv("FIFS_FLAT"); on = !(e && e[0] == '0'); }
+    for (a = 3; a <= 4; a++) {
+        const VertexAttr *v = &s_gpu.attr[a];
+        const uint32_t words = v->type == 0 || v->type == 4 ? 1 : v->size, stride = v->stride / 4, off = v->offset / 4;
+        if (!v->size || !stride) continue;
+        for (i = 0; each && i + each <= count; i += each) {
+            const uint32_t *last = &s_gpu.inline_buf[(i + each - 1) * stride + off];
+            if ((i + each - 1) * stride + off + words > NV_MAX_INLINE) break;
+            for (k = i; k < i + each - 1; k++) {
+                uint32_t *to = &s_gpu.inline_buf[k * stride + off];
+                if (memcmp(to, last, words * 4)) { differ = 1; if (on) memcpy(to, last, words * 4); }
+            }
+        }
+        if (!each && count > 1 && memcmp(&s_gpu.inline_buf[off], &s_gpu.inline_buf[(count - 1) * stride + off], words * 4)) differ = 2;
+    }
+    if (differ && told < 6) {
+        told++;
+        fprintf(stderr, "[FLAT] primitive %u, %u vertices: %s\n", s_gpu.prim, count, differ == 1 ? (on ? "the colours of the last vertex for all" : "left as they are") : "colours that differ, not handled");
+    }
+}
+
+// The same for quads that come from the title's own arrays: the colour is written into the other three corners there, which a flat
+// quad does not read. (The glow and the blur are these: attribute 1, a D3DCOLOR, 0 in three corners and the constant in the last)
+static void flat_quads(void)
+{
+    static int on = -1;
+    static uint32_t told;
+    uint32_t a, i, k;
+    if (s_gpu.shade_mode != 0x1D00u || s_gpu.prim != 8 || s_gpu.idx_count < 4 || s_gpu.idx_count > 1024) return;
+    if (on < 0) { const char *e = getenv("FIFS_FLAT"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    for (a = 0; a < NV_VERTEX_ATTRS; a++) {
+        const VertexAttr *v = &s_gpu.attr[a];
+        uint8_t *base;
+        if (v->type != 0 || !v->size || !v->stride || !v->offset) continue;     // (the colours: D3DCOLOR)
+        base = (uint8_t *)XBOX_HOSTPTR(v->offset);
+        for (i = 0; i + 4 <= s_gpu.idx_count; i += 4) {
+            const uint32_t c = *(const uint32_t *)(base + (size_t)s_idxp[i + 3] * v->stride);
+            for (k = i; k < i + 3; k++) {
+                uint32_t *to = (uint32_t *)(base + (size_t)s_idxp[k] * v->stride);
+                if (*to == c) continue;
+                if (told < 8) { told++; fprintf(stderr, "[FLAT] %u vertices, attribute %u, corner %u: %08X, the last one's %08X\n", s_gpu.idx_count, a, k, *to, c); }
+                *to = c;
+            }
+        }
+    }
+}
+
 static void draw_inline_array(void)
 {
     VertexAttr saved[NV_VERTEX_ATTRS];
@@ -2768,6 +2828,7 @@ static void draw_inline_array(void)
     s_gpu.idx_count = count;
     s_idxp = s_gpu.idx;
 
+    flat_colours(count);
     s_gpu.inline_active = 1;
     draw_primitive();
     s_gpu.inline_active = 0;
@@ -2924,6 +2985,21 @@ static void draw_immediate(void)
 
     /* fetch_attr bounds-checks against inline_count dwords. */
     s_gpu.inline_count = s_gpu.imm_count * IMM_VERTEX_DWORDS;
+    {   // (FIFS_PASSLOG: the corners of the blur, as they come)
+        static int told = -1;
+        if (told < 0) told = getenv("FIFS_PASSLOG") ? 0 : 4;
+        if (told < 4 && s_gpu.blend_enable && (s_gpu.blend_dfactor == 0x8001 || s_gpu.blend_sfactor == 0x8001)) {
+            uint32_t k, a;
+            told++;
+            for (k = 0; k < s_gpu.imm_count && k < 4; k++) {
+                const float *f = (const float *)&s_gpu.inline_buf[k * IMM_VERTEX_DWORDS];
+                fprintf(stderr, "[CORNER] shade %X prim %u, %u of %u |", s_gpu.shade_mode, s_gpu.prim, k, s_gpu.imm_count);
+                for (a = 0; a < 16; a++) if (s_gpu.imm_used >> a & 1) fprintf(stderr, " %u: %.3f %.3f %.3f %.3f", a, f[4 * a], f[4 * a + 1], f[4 * a + 2], f[4 * a + 3]);
+                fputc('\n', stderr);
+            }
+        }
+    }
+    flat_colours(s_gpu.imm_count);
     s_gpu.inline_active = 1;
     draw_primitive();
     s_gpu.inline_active = 0;
@@ -3433,6 +3509,7 @@ static void fast_init(void)
     fast_store(NV097_SET_BLEND_ENABLE, &s_gpu.blend_enable);
     fast_store(NV097_SET_BLEND_EQUATION, &s_gpu.blend_equation);
     fast_store(NV097_SET_BLEND_COLOR, &s_gpu.blend_color);
+    fast_store(0x037C, &s_gpu.shade_mode);
     fast_store(NV097_SET_BLEND_FUNC_SFACTOR, &s_gpu.blend_sfactor);
     fast_store(NV097_SET_BLEND_FUNC_DFACTOR, &s_gpu.blend_dfactor);
     fast_store(0x0358, &s_gpu.color_mask);
@@ -3471,7 +3548,7 @@ static void fast_init(void)
         s_fast[i >> 2] = FAST_IGNORE;         /* (0x0A30..0x0A3C, four floats a draw) */
     for (i = 0x181C; i < 0x1828; i += 4)
         s_fast[i >> 2] = FAST_IGNORE;         /* SET_EYE_VECTOR (fixed-function specular) */
-    s_fast_ready = 1;
+    { extern int g_fifs_walk; const char *e = getenv("FIFS_WALK"); if (e && e[0] == '0') g_fifs_walk = 0; } s_fast_ready = 1;
 }
 
 /* Build 108: a subchannel-0 method that reaches the full decode's default arm has no effect (every
@@ -3581,7 +3658,7 @@ void nv2a_pb_exec_methods(uint32_t subch, uint32_t method, int noninc, const uin
  * sees what it saw before. Returns the words taken (0: the table is not ready, or a frame trace is
  * on -- the caller's old path does those). hp/he: the stream in host memory, va: hp's guest
  * address. RECOMP_PB_FASTRUN=0: the old path; RECOMP_PB_FASTRUN_AB=<s>: on/off every s seconds. */
-int g_pb_fastrun = 1;
+int g_pb_fastrun = 1; extern int g_fifs_walk; static uint32_t exec_run(const uint32_t *hp, const uint32_t *he, uint32_t va, volatile uint32_t *getp, uint32_t *ncmds, uint32_t *nidx, uint32_t *nother);   // fifastreet: at the end of the file
 static __attribute__((noinline)) void fastrun_other(uint32_t method, uint32_t param, uint32_t f)
 {
     switch (f) {
@@ -3611,8 +3688,8 @@ uint32_t nv2a_pb_exec_fastrun(const uint32_t *hp, const uint32_t *he, uint32_t v
 {
     const uint32_t *p = hp;
     uint32_t nc = 0, ni = 0, nw = 0;
-    if (!s_fast_ready || s_ftrace == 2)
-        return 0;
+    if (!s_fast_ready || s_ftrace == 2 || g_fifs_walk)
+        return s_fast_ready && s_ftrace != 2 ? exec_run(hp, he, va, getp, ncmds, nidx, nother) : 0;
     while (p < he) {
         const uint32_t w = *p;
         uint32_t count, method, i;
@@ -3951,6 +4028,12 @@ static __attribute__((noinline)) void exec_method_full(uint32_t subch, uint32_t 
         uint32_t rbase = s_gpu_report_ctx ? nv2a_dma_base(s_gpu_report_ctx) : 0xFFFFFFFFu;
         uint32_t at = dma_resolve(((rbase == 0xFFFFFFFFu ? 0u : rbase)
                                    + (param & 0x00FFFFFFu)) & 0x0FFFFFFFu);
+        /* FIFA Street 2: with the DMA object at 0, D3D sends the whole physical address with only bit 24 turned into
+         * the report's type (address & 0xEFFFFFF | 0x1000000); it asks for the block below 16 MB, so that bit was 0.
+         * Ours is in the low pool, at 0x04001000: 24 bits made that 0x1000, and the title waited for ever at the
+         * first test of a match (a gamebreaker) */
+        if (rbase == 0xFFFFFFFFu || !rbase)
+            at = dma_resolve(param & 0x0EFFFFFFu);
         {
             static int shown, limit = -1;
             if (limit < 0) limit = getenv("RECOMP_REPORT_TRACE") ? 400 : 4;
@@ -3968,6 +4051,9 @@ static __attribute__((noinline)) void exec_method_full(uint32_t subch, uint32_t 
         __sync_synchronize();       /* the result is visible before any later GET */
         break;
     }
+    case 0x037C:
+        s_gpu.shade_mode = param;
+        break;
     case NV097_SET_BLEND_COLOR:
         s_gpu.blend_color = param;
         break;
@@ -4009,8 +4095,10 @@ static __attribute__((noinline)) void exec_method_full(uint32_t subch, uint32_t 
                 draw_immediate();
             else if (s_gpu.inline_count)
                 draw_inline_array();
-            else
+            else {
+                flat_quads();
                 draw_primitive();
+            }
             s_gpu.prim = 0;
             s_gpu.inline_count = 0;
             s_gpu.imm_count = 0;
@@ -4563,3 +4651,135 @@ void nv2a_pb_exec_report(void)
 #endif
 #include "nv2a_glq.h"
 #include "nv2a_gpu_gl.inc"
+
+// fifastreet: the walk of the title's commands (FIFS_WALK=0, or FIFS_AB=16384: nv2a_pb_exec_fastrun's old loop). Same results; what
+// changes is the way there: a draw is ~14 stretches of constants, a program and a list of indices between plain state, and each of
+// them went back to pb_walk and through its tests for every kind of command. Here they are taken in place, the few kinds of state
+// that are not a plain store have their own case, and GET is told at the commands that do more than store (begin, end, waits), some
+// 2 KB apart. Down here so that the line numbers GCC's counts go by (pgo/gcda) stay as they were
+int g_fifs_walk = 1;
+static uint32_t exec_run(const uint32_t *hp, const uint32_t *he, uint32_t va, volatile uint32_t *getp, uint32_t *ncmds, uint32_t *nidx, uint32_t *nother)
+{
+	extern uint32_t nv2a_vsh_const_run(const uint32_t *p, const uint32_t *he, uint32_t *cmds, uint32_t *cwords);
+	extern uint32_t xbox_ContiguousAllocatedBytes(void);
+	extern uint32_t g_pb_words_const, g_pb_words_prog;
+	const uint32_t *p = hp;
+	uint32_t nc = 0, ni = 0, nw = 0, n_const = 0, n_prog = 0;
+	// (what a command names was allocated before the title sent it, so this is not behind for any of them)
+	const uint32_t contig = xbox_ContiguousAllocatedBytes();
+	uint32_t *const gpu = (uint32_t *)(void *)&s_gpu;
+#define TELL_GET() do { if (getp) *getp = (va + 4u * (uint32_t)(p - hp)) & 0x0FFFFFFFu; } while (0)
+	while (p < he) {
+		const uint32_t w = *p;
+		uint32_t count, at;
+		const uint32_t *wp, *end;
+		if (__builtin_expect((w & 0xE003E003u) != 0, 0)) {
+			if (w == 0x0008FFF8u && he - p > 2) {        // dah2 IDXREF: address, count
+				nc++;
+				ni += (p[2] + 1u) >> 1;
+				nv2a_pb_exec_idxref(p[1], p[2]);
+				p += 3;
+				continue;
+			}
+			break;
+		}
+		count = w >> 18;
+		at = (w & 0x1FFCu) >> 2;
+		if (at == 0x0B80u >> 2) {
+			const uint32_t used = nv2a_vsh_const_run(p, he, &nc, &n_const);
+			if (!used)
+				break;
+			p += used;
+			continue;
+		}
+		if (__builtin_expect(!count || (uint32_t)(he - p - 1) < count, 0))
+			break;
+		wp = p + 1;
+		end = wp + count;
+		if (at == 0x0B00u >> 2 && count <= 32) {
+			uint32_t l;
+			for (l = 6; l < count + 8; l += 8)
+				__builtin_prefetch(wp + l);
+			nv2a_vsh_program_words(wp, count);
+			nc++;
+			n_prog += count;
+			p = end;
+			continue;
+		}
+		if (at - (0x0B00u >> 2) < 0x100u >> 2 || at - (0x1800u >> 2) < 0x1Cu >> 2)
+			break;
+		__builtin_prefetch(wp + 24);
+		nc++;
+		if (at - (0x1800u >> 2) < 0x200u >> 2) ni += count; else nw += count;
+		do {
+			const uint32_t f = s_fast[at & 0x7FFu], param = *wp++;
+			if (__builtin_expect((int32_t)f < 0, 1)) {
+				gpu[f & ~FAST_STORE] = param;
+				continue;
+			}
+			switch (f) {
+			case FAST_IGNORE:
+				break;
+			case FAST_AFMT: {
+				VertexAttr *a = &s_gpu.attr[(at - (NV097_SET_VERTEX_DATA_ARRAY_FORMAT >> 2)) & 15];
+				a->type = param & 0x0F;
+				a->size = (param >> 4) & 0x0F;
+				a->stride = (param >> 8) & 0xFF;
+				break;
+			}
+			case FAST_AOFF:
+				s_gpu.attr[(at - (NV097_SET_VERTEX_DATA_ARRAY_OFFSET >> 2)) & 15].offset =
+					__builtin_expect(param < contig, 1) ? XBOX_CONTIG_BASE + param : dma_resolve(param);
+				break;
+			case FAST_CLOAD:
+				nv2a_vsh_set_constant_load(param);
+				break;
+			case FAST_TEX:
+				tex_stage_method(at << 2, param);
+				break;
+			default:
+				switch (at << 2) {
+				case 0x1E60:                              /* COMBINER_CONTROL */
+					s_gpu.rc.control = param;
+					s_gpu.rc_seen = 1;
+					break;
+				case 0x1E9C:                              /* _PROGRAM_LOAD */
+					nv2a_vsh_set_load_slot(param);
+					break;
+				case 0x1EA0:                              /* _PROGRAM_START */
+					nv2a_vsh_set_start_slot(param);
+					break;
+				case 0x0A20: case 0x0A24: case 0x0A28: case 0x0A2C:
+					nv2a_vsh_constant_component(59, at & 3u, param);
+					break;
+				case 0x0AF0: case 0x0AF4: case 0x0AF8: case 0x0AFC:
+					nv2a_vsh_constant_component(58, at & 3u, param);
+					break;
+				case NV097_SET_BEGIN_END:
+					TELL_GET();
+					if (param) {
+						s_gpu.prim = param;
+						s_idxp = s_gpu.idx;
+						s_gpu.idx_count = 0;
+						s_gpu.iref_ok = 0;
+						s_gpu.inline_count = 0;
+						s_gpu.imm_count = 0;
+						break;
+					}
+					exec_method_full(0, NV097_SET_BEGIN_END, 0);
+					break;
+				default:
+					TELL_GET();
+					exec_method_full(0, at << 2, param);
+					break;
+				}
+			}
+		} while (at++, wp < end);
+		p = end;
+	}
+#undef TELL_GET
+	g_gpu_phase = 1;
+	*ncmds += nc; *nidx += ni; *nother += nw;
+	g_pb_words_const += n_const; g_pb_words_prog += n_prog;
+	return (uint32_t)(p - hp);
+}

@@ -21,6 +21,7 @@
 #include <psp2/audioout.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
+#include <arm_neon.h>
 #else
 #include <SDL2/SDL.h>
 #endif
@@ -55,12 +56,14 @@ typedef struct {
 } Pkt;
 
 typedef struct {
-    int used, stream, ch, fmt;
+    int used, stream;
+    int playing, loop, paused;
+    int tailn;                      /* (these first: one cache line tells whether the voice has anything to mix) */
+    int ch, fmt;
     uint32_t align, base_rate, rate;
     /* buffer voices */
     const uint8_t *data;
     uint32_t bytes, frames;
-    int playing, loop, paused;
     uint32_t ls, le;                /* loop region in frames (le 0: the whole buffer) */
     uint64_t pos;                   /* 32.32 frames into data (or the head packet) */
     /* ADPCM: the block last decoded */
@@ -91,7 +94,6 @@ typedef struct {
     /* build 117: a voice the game stops, restarts from the start, pauses or frees while it sounds
      * leaves a short tail -- its last output fading to nothing -- instead of a step (a click) */
     float tail[2];
-    int tailn;
     uint32_t restarts;              /* restarts from the start while it played (this report) */
     /* build 120: a 3D sound the game starts and only then places (Play, then SetPosition a moment
      * later -- the title's order for every footstep and effect) waits up to two grains for its
@@ -296,6 +298,139 @@ static void mix_tail(Voice *v, float *out, int n)
     v->tailn = 0;
 }
 
+#if defined(__vita__)
+// fifastreet: the same mix by stretches. While the four frames of the window are inside the buffer or packet,
+// the source is laid out in a row and mixed four samples at a time. A voice at 48 kHz is not interpolated
+// (the curve gives the sample itself) and a silent one only moves on.
+#define RUN_SRC 1100
+static float s_run[2][RUN_SRC + 8];
+static uint32_t s_mix_us, s_mix_max, s_mix_voices, s_mix_silent;
+
+static void run_source(Voice *v, const uint8_t *data, uint32_t first, uint32_t count, float *l, float *r)
+{
+    uint32_t i = 0;
+    if (v->fmt == DAH2_FMT_XADPCM) {
+        while (i < count) {
+            const uint32_t at = first + i, blk = at / BLK_FRAMES, o = at - blk * BLK_FRAMES;
+            uint32_t m = BLK_FRAMES - o, k;
+            if (m > count - i) m = count - i;
+            if ((int32_t)blk != v->cblk || data != v->cbase) {
+                adpcm_block(data + (size_t)blk * v->align, v->ch, v->cs);
+                v->cblk = (int32_t)blk;
+                v->cbase = data;
+            }
+            for (k = 0; k < m; k++) l[i + k] = v->cs[0][o + k] * (1.0f / 32768.0f);
+            if (v->ch > 1)
+                for (k = 0; k < m; k++) r[i + k] = v->cs[1][o + k] * (1.0f / 32768.0f);
+            i += m;
+        }
+    } else if (v->fmt == DAH2_FMT_PCM16 && v->ch == 1) {
+        const int16_t *p = (const int16_t *)data + first;
+        for (; i + 4 <= count; i += 4) vst1q_f32(l + i, vcvtq_n_f32_s32(vmovl_s16(vld1_s16(p + i)), 15));
+        for (; i < count; i++) l[i] = p[i] * (1.0f / 32768.0f);
+    } else
+        for (; i < count; i++) {
+            float x[2];
+            fetch(v, data, first + i, x);
+            l[i] = x[0];
+            if (v->ch > 1) r[i] = x[1];
+        }
+}
+
+static inline float32x4_t run_curve(const float *src, const uint32_t at[4], float32x4_t t)
+{
+    const float32x4x2_t a = vtrnq_f32(vld1q_f32(src + at[0]), vld1q_f32(src + at[1]));
+    const float32x4x2_t b = vtrnq_f32(vld1q_f32(src + at[2]), vld1q_f32(src + at[3]));
+    const float32x4_t p0 = vcombine_f32(vget_low_f32(a.val[0]), vget_low_f32(b.val[0]));
+    const float32x4_t p1 = vcombine_f32(vget_low_f32(a.val[1]), vget_low_f32(b.val[1]));
+    const float32x4_t p2 = vcombine_f32(vget_high_f32(a.val[0]), vget_high_f32(b.val[0]));
+    const float32x4_t p3 = vcombine_f32(vget_high_f32(a.val[1]), vget_high_f32(b.val[1]));
+    float32x4_t c = vmlaq_n_f32(vsubq_f32(p3, p0), vsubq_f32(p1, p2), 3.0f);
+    float32x4_t q = vsubq_f32(vaddq_f32(p0, p0), p3);
+    q = vmlaq_n_f32(vmlsq_n_f32(q, p1, 5.0f), p2, 4.0f);
+    c = vmlaq_f32(q, t, c);
+    c = vmlaq_f32(vsubq_f32(p2, p0), t, c);
+    return vmlaq_f32(p1, vmulq_n_f32(t, 0.5f), c);
+}
+
+/* Mixes up to n frames from v->pos on; how many it did (0: the window touches an end, one by one then) */
+static int mix_run(Voice *v, const uint8_t *data, uint32_t frames, uint64_t step, float *out, int n, float gl, float gr, float dl, float dr)
+{
+    const uint32_t idx = (uint32_t)(v->pos >> 32);
+    const uint32_t frac0 = (uint32_t)v->pos;
+    const int stereo = v->ch > 1, plain = step == 1ull << 32 && !frac0;
+    uint32_t last, count;
+    float *l = s_run[0], *r = stereo ? s_run[1] : s_run[0];
+    int i, m = n;
+    if (!step || idx < 1 || (uint64_t)idx + 6 >= frames) return 0;
+    if (v->le && idx == v->ls) return 0;       /* back from the loop's end: the window still holds it */
+    last = idx + (uint32_t)((frac0 + step * (uint64_t)(m - 1)) >> 32);
+    if (last + 2 >= frames || last - idx > RUN_SRC - 4) {
+        uint32_t room = frames - 3 - idx;                 /* how far the last index may go */
+        if (room > RUN_SRC - 4) room = RUN_SRC - 4;
+        m = (int)((((uint64_t)(room + 1) << 32) - 1 - frac0) / step) + 1;
+        if (m > n) m = n;
+        last = idx + (uint32_t)((frac0 + step * (uint64_t)(m - 1)) >> 32);
+    }
+    if (m < 4) return 0;
+    if (gl == 0.0f && gr == 0.0f && dl == 0.0f && dr == 0.0f) {
+        run_source(v, data, last - 1, 4, l, r);
+        for (i = 0; i < 4; i++) { v->w[i][0] = l[i]; v->w[i][1] = r[i]; }
+        v->last[0] = v->last[1] = 0.0f;
+        s_mix_silent++;
+    } else {
+        const float ramp[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+        float32x4_t vgl = vmlaq_n_f32(vdupq_n_f32(gl), vld1q_f32(ramp), dl), vgr = vmlaq_n_f32(vdupq_n_f32(gr), vld1q_f32(ramp), dr);
+        const float32x4_t vdl = vdupq_n_f32(4.0f * dl), vdr = vdupq_n_f32(4.0f * dr);
+        float tmp[8] = { 0 };
+        uint64_t pos = frac0;
+        count = last - idx + 4;
+        run_source(v, data, idx - 1, count, l, r);
+        for (i = 0; i < m; i += 4) {
+            float *o = i + 4 <= m ? out + 2 * i : tmp;
+            float32x4_t s0, s1;
+            float32x4x2_t d;
+            if (o == tmp) { int k; for (k = 0; k < 2 * (m - i); k++) tmp[k] = out[2 * i + k]; }
+            if (plain) {
+                s0 = vld1q_f32(l + 1 + i);
+                s1 = stereo ? vld1q_f32(r + 1 + i) : s0;
+            } else {
+                uint32_t at[4], fr[4];
+                int k;
+                float32x4_t t;
+                for (k = 0; k < 4; k++) {
+                    at[k] = i + k < m ? (uint32_t)(pos >> 32) : 0;
+                    fr[k] = (uint32_t)pos;
+                    pos += step;
+                }
+                t = vcvtq_n_f32_u32(vld1q_u32(fr), 32);
+                s0 = run_curve(l, at, t);
+                s1 = stereo ? run_curve(r, at, t) : s0;
+            }
+            s0 = vmulq_f32(s0, vgl);
+            s1 = vmulq_f32(s1, vgr);
+            d = vld2q_f32(o);
+            d.val[0] = vaddq_f32(d.val[0], s0);
+            d.val[1] = vaddq_f32(d.val[1], s1);
+            vst2q_f32(o, d);
+            if (o == tmp) { int k; for (k = 0; k < 2 * (m - i); k++) out[2 * i + k] = tmp[k]; }
+            if (i + 4 >= m) {
+                float a[4], b[4];
+                vst1q_f32(a, s0); vst1q_f32(b, s1);
+                v->last[0] = a[m - 1 - i]; v->last[1] = b[m - 1 - i];
+            }
+            vgl = vaddq_f32(vgl, vdl);
+            vgr = vaddq_f32(vgr, vdr);
+        }
+        for (i = 0; i < 4; i++) { v->w[i][0] = l[count - 4 + i]; v->w[i][1] = r[count - 4 + i]; }
+    }
+    v->wi = (int32_t)last - 1;
+    v->have_pair = 1;
+    v->pos += step * (uint64_t)m;
+    return m;
+}
+#endif
+
 static void mix_voice(Voice *v, float *out, int n)
 {
     /* rate and the target gains are set by the game thread without the
@@ -349,6 +484,17 @@ static void mix_voice(Voice *v, float *out, int n)
             v->have_pair = 0;
             break;
         }
+#if defined(__vita__)
+        if (fade >= 1.0f) {
+            const int m = mix_run(v, data, frames, step, out + 2 * i, n - i, gl, gr, dl, dr);
+            if (m) {
+                gl += dl * (float)m;
+                gr += dr * (float)m;
+                i += m - 1;
+                continue;
+            }
+        }
+#endif
         {   /* the window: frames idx-1 .. idx+2 */
             const int32_t want = (int32_t)idx - 1;
             int32_t k = v->have_pair ? want - v->wi : 4;
@@ -414,6 +560,9 @@ static uint32_t s_over;
 static void mix_grain(int16_t *pcm, int n)
 {
     int i;
+#if defined(__vita__)
+    const uint32_t began = (uint32_t)audio_now_us();
+#endif
     memset(s_mixbuf, 0, sizeof(float) * 2 * (size_t)n);
     /* The lock is taken per voice, not across the whole mix: the game
      * thread takes it to start, stop and feed voices, and a grain's mix
@@ -432,8 +581,12 @@ static void mix_grain(int16_t *pcm, int n)
             v->cl = v->tl; v->cr = v->tr;                                  /* (none came: where it last was) */
             s_ev_3d_late++;
         }
-        if (sounding(v))
+        if (sounding(v)) {
             mix_voice(v, s_mixbuf, n);
+#if defined(__vita__)
+            s_mix_voices++;
+#endif
+        }
         pthread_mutex_unlock(&s_mx);
     }
     s_grains++;
@@ -504,6 +657,22 @@ static void mix_grain(int16_t *pcm, int n)
         if (x < -1.0f) x = -1.0f;
         pcm[i] = (int16_t)(x * 32767.0f);
     }
+#if defined(__vita__)
+    {   // FIFS_BLOCKS: what a grain takes, everything that ran over it included
+        static int say = -1;
+        static uint32_t grains;
+        const uint32_t us = (uint32_t)audio_now_us() - began;
+        if (say < 0) say = getenv("FIFS_BLOCKS") != NULL;
+        s_mix_us += us;
+        if (us > s_mix_max) s_mix_max = us;
+        if (++grains == (uint32_t)GRAINS_5S) {
+            if (say)
+                fprintf(stderr, "[MIX] a grain: %u us, longest %u; voices %.1f, silent %.1f\n", s_mix_us / grains, s_mix_max,
+                        (double)s_mix_voices / grains, (double)s_mix_silent / grains);
+            s_mix_us = s_mix_max = s_mix_voices = s_mix_silent = grains = 0;
+        }
+    }
+#endif
 }
 
 /* ---- output -------------------------------------------------------------- */

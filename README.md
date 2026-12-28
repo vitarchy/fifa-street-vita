@@ -25,8 +25,9 @@ rebuilt for the console.
   menus taken from pictures of the game's Spanish edition.
 - Saves, kept on the memory card, the same ones in every language.
 - **HD texture pack, optional but highly recommended** (separate download, see below): venues, balls, kits,
-  scoreboard and menus upscaled with AI, and the Vita's own buttons in the menus and
-  loading screens. The players' faces are the game's own.
+  scoreboard and menus upscaled with AI. The players' faces are the game's own.
+- **The Vita's buttons** in the menus, the scoreboard, the loading screens and the controls screen, with or
+  without the pack.
 - **All 10 venues**, and an option that unlocks everything from the start.
 
 ## What you need
@@ -69,7 +70,7 @@ game has no Spanish one.
 
 ## Installation
 
-1. **Install the port.** Download `fifa-street-vita-1.0.vpk` from the
+1. **Install the port.** Download `fifa-street-vita-1.1.vpk` from the
    [Releases](../../releases) page, copy it to the Vita (in VitaShell, **SELECT**
    starts USB or FTP transfer) and open it in VitaShell to install it.
 2. **Copy the game's files** to **`ux0:data/fifastreet/`** (create the folder if it is
@@ -85,7 +86,8 @@ Highly recommended: the game looks much better with it, and the speed in
 [Performance](#performance) was measured with it.
 
 A separate download, `fifa-street-vita-hd-textures-1.0.zip`. It is not kept in this
-repository: the link and its SHA-256 are in the notes of each release.
+repository: the link and its SHA-256 are in the notes of each release. It is also the one for
+1.1: if you have it, there is nothing to download again.
 
 1. Copy the zip to the Vita and open it in VitaShell.
 2. Copy the **`fifastreet`** folder inside it, go to **`ux0:data/`** and paste. It merges
@@ -94,8 +96,8 @@ repository: the link and its SHA-256 are in the notes of each release.
 It adds two files, `hd.pak` and `hd.lst` (170 MB), and they go together. Delete them to
 play without the pack.
 
-Without it the game runs the same, but the menus and loading screens keep the Xbox pad's
-buttons: A is ✕, B is ○, X is □ and Y is △.
+Without it the game runs the same and the pictures are its own, with the Vita's buttons in place
+of the Xbox pad's (since 1.1).
 
 When everything is in place, `ux0:data/fifastreet/` looks like this:
 

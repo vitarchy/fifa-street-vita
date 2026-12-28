@@ -54,4 +54,4 @@ int fnmatch(const char *pat, const char *s, int flags)
 
 // vita-elf-create writes its tables (~4 KB) between the code and the data, which starts at the next 64 KB: when the
 // code ends too near that line it fails with "segment 1 overlaps". This moves the end past it: another size if it fails again
-__attribute__((used, retain)) const char vita_elf_room[0x2000] = { 1 };
+__attribute__((used, retain)) const char vita_elf_room[0x4000] = { 1 };

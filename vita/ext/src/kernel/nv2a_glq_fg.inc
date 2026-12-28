@@ -197,7 +197,7 @@ static void fg_mode_init(void)
     if ((e = getenv("RECOMP_FG_NBR"))) s_fg_nbr = atoi(e) != 0;
     if ((e = getenv("RECOMP_FG_AB"))) s_fg_ab = atoi(e);
     if ((e = getenv("RECOMP_FG_LOG"))) s_fg_logn = atoi(e);
-    s_fg_dump = getenv("RECOMP_FG_DUMP");
+    s_fg_dump = getenv("RECOMP_FG_DUMP"); if ((e = getenv("FIFS_FG"))) s_fg_user = atoi(e) != 0;     // fifastreet
     if ((e = getenv("RECOMP_FG_DUMP_EVERY"))) s_fg_dump_every = atoi(e) > 0 ? atoi(e) : 1;
     if ((e = getenv("RECOMP_FG_DUMP_FROM"))) s_fg_dump_from = atoi(e);
     s_fg_engaged = 1;

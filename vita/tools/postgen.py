@@ -142,16 +142,16 @@ def dispatch(text):
 
 FUNCTION = re.compile(r'(^void \w+\(void\)\n\{\n)(.*?)(^\}\n)', re.M | re.S)
 
-# Native versions of the game's own functions (NATIVE=native,d3d): the callers are still analysed with
+# Native versions of the game's own functions (NATIVE=native,d3d,dpad): the callers are still analysed with
 # the original body
 NATIVE = set()
-for f in ('native.c', 'd3d.c'):
+for f in ('native.c', 'd3d.c', 'dpad.c'):
 	if f[:-2] in os.environ.get('NATIVE', '').split(','):
 		NATIVE |= set(re.findall(r'^void (sub_[0-9A-F]{8})\(void\)(?!;)', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', f)).read(), re.M))
 
 # "extern void sub_X_game(void);" in one of them keeps the original too, under that name
 KEPT = set()
-for f in ('native.c', 'd3d.c'):
+for f in ('native.c', 'd3d.c', 'dpad.c'):
 	KEPT |= set(re.findall(r'^extern void (sub_[0-9A-F]{8})_game\(void\);', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', f)).read(), re.M))
 
 def names(p):

@@ -8,7 +8,7 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "FIFA Street")
 set(VITA_TITLEID "FIFS00001")
-set(VITA_VERSION "01.00")
+set(VITA_VERSION "01.10")
 # Extended memory mode, as the reference port
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 
@@ -77,10 +77,10 @@ if(LTO)
 endif()
 
 file(GLOB HOST src/*.c)
-# Native versions of the game's hottest functions (NATIVE=native,d3d), the same as in tools/postgen.py
+# Native versions of the game's hottest functions (NATIVE=native,d3d,dpad), the same as in tools/postgen.py
 set(NATIVE "" CACHE STRING "")
 string(REPLACE "," ";" NATIVE_FILES "${NATIVE}")
-foreach(f native d3d)
+foreach(f native d3d dpad)
 	if(NOT f IN_LIST NATIVE_FILES)
 		list(FILTER HOST EXCLUDE REGEX "/${f}\\.c$")
 	endif()
@@ -109,7 +109,25 @@ foreach(f ${GCOV_FILES})
 	if(GCOV STREQUAL "generate")
 		set_property(SOURCE ${f} APPEND PROPERTY COMPILE_OPTIONS -fprofile-arcs -fno-profile-values -fprofile-info-section=gcov_info)
 	elseif(GCOV STREQUAL "use" AND PGO AND EXISTS ${counts})
-		set_property(SOURCE ${f} APPEND PROPERTY COMPILE_OPTIONS -fprofile-use=${counts} -fprofile-correction -fprofile-partial-training -Wno-coverage-mismatch)
+		# GCC takes -fprofile-use as a folder, and looks there for the object's whole path with # for each /
+		file(RELATIVE_PATH object ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+		if(IS_ABSOLUTE ${f})
+			file(RELATIVE_PATH object ${CMAKE_CURRENT_SOURCE_DIR} ${f})
+		endif()
+		string(REPLACE "/" "#" object "${CMAKE_BINARY_DIR}/CMakeFiles/fifastreet.dir/${object}.gcda")
+		# and it knows the static functions by the path of their file. pgo/gcda/FOLDER: the one written in the counts, when it is not this
+		if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pgo/gcda/FOLDER)
+			file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pgo/gcda/FOLDER folder)
+			file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/gcda)
+			execute_process(COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/gcda_path.py ${counts} ${CMAKE_BINARY_DIR}/gcda/${object}
+				${folder} ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR} RESULT_VARIABLE failed)
+			if(failed)
+				message(FATAL_ERROR "The counts of ${name} could not be moved to this folder")
+			endif()
+		else()
+			configure_file(${counts} ${CMAKE_BINARY_DIR}/gcda/${object} COPYONLY)
+		endif()
+		set_property(SOURCE ${f} APPEND PROPERTY COMPILE_OPTIONS -fprofile-use=${CMAKE_BINARY_DIR}/gcda -fprofile-correction -fprofile-partial-training -Wno-coverage-mismatch)
 		set_property(SOURCE ${f} APPEND PROPERTY OBJECT_DEPENDS ${counts})
 	endif()
 endforeach()
@@ -140,5 +158,6 @@ set(ART ${CMAKE_CURRENT_SOURCE_DIR}/../profile/vita)
 vita_create_vpk(fifastreet.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
 	FILE ${ART}/icon0.png sce_sys/icon0.png
 	FILE ${ART}/bg.png sce_sys/livearea/contents/bg.png
+	FILE ${ART}/buttons.pak buttons.pak
 	FILE ${ART}/startup.png sce_sys/livearea/contents/startup.png
 	FILE ${ART}/template.xml sce_sys/livearea/contents/template.xml)

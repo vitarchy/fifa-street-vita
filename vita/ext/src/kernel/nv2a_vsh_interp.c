@@ -427,8 +427,8 @@ const float *nv2a_vsh_constant(uint32_t index)
 
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
-    if (index < NV2A_VSH_CONSTANTS && comp < 4)
-        memcpy(&s_const[index][comp], &word, 4);
+    if (index < NV2A_VSH_CONSTANTS && comp < 4) { if (!memcmp(&s_const[index][comp], &word, 4)) return;     // fifastreet: the same again is not a change
+        memcpy(&s_const[index][comp], &word, 4); }
     CBLK_MARK(index);
     s_const_gen++;
 }
@@ -666,3 +666,100 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
     }
     return 0;
 }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+// fifastreet: the constants as the title sends them, a register and then commands of up to 32 words one after another, all in one
+// call (nv2a_pb_exec_run): the same comparing and copying as consts_load_neon, but the words are walked once, a block of 8 that two
+// commands share is marked once, and only the next command's lines are asked for. Down here so that the line numbers GCC's
+// counts go by (pgo/gcda) stay as they were
+// Returns the words taken, 0 if this is for the long way. Counts the commands and the words that are constants
+uint32_t nv2a_vsh_const_run(const uint32_t *p, const uint32_t *he, uint32_t *cmds, uint32_t *cwords)
+{
+	const uint32_t *const from = p;
+	uint32_t load = s_const_load, n_cmds = 0, n_words = 0, pending = 0;
+	const uint32_t gnext = s_const_gen + 1u;
+	const uint32x2_t vgen = vdup_n_u32(gnext);
+	uint32x4_t d = vdupq_n_u32(0), all = d;
+	if (__builtin_expect(s_const_word != 0 || load > NV2A_VSH_CONSTANTS, 0))
+		return 0;
+#define MARK(b) do { \
+		uint32_t *const g = &s_cblk_gen[b]; \
+		uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d)); \
+		all = vorrq_u32(all, d); \
+		m = vpmax_u32(m, m); \
+		m = vtst_u32(m, m); \
+		vst1_lane_u32(g, vbsl_u32(m, vgen, vld1_dup_u32(g)), 0); \
+		d = vdupq_n_u32(0); \
+		pending = 0; \
+	} while (0)
+	__builtin_prefetch(p + 9);
+	__builtin_prefetch(p + 17);
+	__builtin_prefetch(p + 25);
+	__builtin_prefetch(p + 33);
+	while (he - p >= 2) {
+		const uint32_t w = *p, n = w >> 18;
+		if ((w & 0xE003FFFFu) != 0x0B80u) {
+			if (w != 0x00041EA4u || p[1] > NV2A_VSH_CONSTANTS)
+				break;
+			if (pending)
+				MARK(load >> 3);
+			load = p[1];
+			p += 2;
+			n_cmds++;
+			continue;
+		}
+		if (__builtin_expect(w != 0x00800B80u && (n - 1u > 31u || (n & 3u)), 0))
+			break;
+		if (__builtin_expect(load + n / 4u > NV2A_VSH_CONSTANTS || he - p <= (int32_t)n, 0))
+			break;
+		{
+			const uint32_t end = load + n / 4u;
+			const uint32_t *src = p + 1;
+			uint32_t *dst = (uint32_t *)__builtin_assume_aligned(s_const[load], 16);
+			p += n + 1;
+			__builtin_prefetch(p + 8);
+			__builtin_prefetch(p + 16);
+			__builtin_prefetch(p + 24);
+			__builtin_prefetch(p + 32);
+			do {
+				uint32_t k = 8u - (load & 7u);
+				if (k > end - load)
+					k = end - load;
+				load += k;
+				if (k & 4u || k == 8u) do
+					__asm__ volatile(
+						"vldmia %0!, {d16-d23}\n\tvldmia %1, {d24-d31}\n\t"
+						"veor q12, q12, q8\n\tveor q13, q13, q9\n\tveor q14, q14, q10\n\tveor q15, q15, q11\n\t"
+						"vstmia %1!, {d16-d23}\n\t"
+						"vorr q12, q12, q13\n\tvorr q14, q14, q15\n\tvorr %q2, %q2, q12\n\tvorr %q2, %q2, q14"
+						: "+r"(src), "+r"(dst), "+w"(d) : : "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15", "memory");
+				while ((k -= 4) >= 4u);
+				for (; k; k--, src += 4, dst += 4) {
+					const uint32x4_t b = vld1q_u32(src);
+					d = vorrq_u32(d, veorq_u32(vld1q_u32(dst), b));
+					vst1q_u32(dst, b);
+				}
+				pending = 1;
+				if (!(load & 7u))
+					MARK((load - 1u) >> 3);
+			} while (load < end);
+			n_cmds++;
+			n_words += n;
+		}
+	}
+	if (pending)
+		MARK(load >> 3);
+#undef MARK
+	if (p == from)
+		return 0;
+	s_const_load = load;
+	{
+		const uint32x2_t m = vorr_u32(vget_low_u32(all), vget_high_u32(all));
+		if (vget_lane_u32(vpmax_u32(m, m), 0))
+			s_const_gen = gnext;
+	}
+	*cmds += n_cmds;
+	*cwords += n_words;
+	return (uint32_t)(p - from);
+}
+#endif

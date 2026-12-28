@@ -91,7 +91,7 @@ if [ ! -f "$BUILD/gen-vita/.done" ] || [ -n "$(find "$REPO/vita/src" "$REPO/vita
 	mkdir -p "$BUILD/gen-vita"
 	rm -rf "$BUILD/gen-new"
 	touch "$BUILD/gen-stamp"
-	NATIVE=native,d3d python3 "$REPO/vita/tools/postgen.py" "$BUILD/gen" "$BUILD/gen-new" > "$BUILD/postgen.log"
+	NATIVE=native,d3d,dpad python3 "$REPO/vita/tools/postgen.py" "$BUILD/gen" "$BUILD/gen-new" > "$BUILD/postgen.log"
 	for f in "$BUILD/gen-new"/*; do
 		cmp -s "$f" "$BUILD/gen-vita/${f##*/}" || cp "$f" "$BUILD/gen-vita/"
 	done
@@ -110,7 +110,7 @@ fi
 say "Building the port with $JOBS jobs"
 cmake -S "$REPO/vita" -B "$BUILD/vita" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGEN_DIR="$BUILD/gen-vita" \
 	-DVITAGL_LIB="$BUILD/vitaGL/libvitaGL.a" -DVITAGL_INC="$BUILD/vitaGL-inc" \
-	-DNATIVE=native,d3d -DHOST_OPT=-O3 -DGCOV=use -DLTO=ON "-DPGO=$REPO/vita/pgo/fifastreet.profdata" > "$BUILD/vita.log"
+	-DNATIVE=native,d3d,dpad -DHOST_OPT=-O3 -DGCOV=use -DLTO=ON "-DPGO=$REPO/vita/pgo/fifastreet.profdata" > "$BUILD/vita.log"
 ninja -C "$BUILD/vita" -j "$JOBS" >> "$BUILD/vita.log" 2>&1 || { grep -E 'error|undefined' "$BUILD/vita.log" | head -20; fail "the build failed (log: $BUILD/vita.log)"; }
 cp "$BUILD/vita/fifastreet.vpk" "$BUILD/fifastreet.vpk"
 say "Done: $BUILD/fifastreet.vpk"

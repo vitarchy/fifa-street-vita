@@ -272,7 +272,10 @@ void sub_00266ED0(void) {
 // slowly, so that the match's sounds are not held back for nothing. FIFS_SOUND_LEAD=<frames> fixes it
 static void ring_lead(uint32_t cursor) {
 	static int fixed = -1;
-	static uint32_t last, before, start, late, longest, calls;
+	static uint32_t last, before, start, late, longest, calls, since, need_now, need_past;
+	static int hold = -1;
+	if (hold < 0)
+		hold = !(getenv("FIFS_SOUND_HOLD") && atoi(getenv("FIFS_SOUND_HOLD")) == 0);
 	if (fixed < 0)
 		fixed = getenv("FIFS_SOUND_LEAD") ? atoi(getenv("FIFS_SOUND_LEAD")) : 0;
 	const uint32_t most = MEM32(RING_LENGTH) - 336, now = NOW, gap = last ? now - last : 0;
@@ -283,11 +286,21 @@ static void ring_lead(uint32_t cursor) {
 	if (gap > longest)
 		longest = gap;
 	late += need > lead;
+	// The lead went down again a few seconds after each late one, and the next was just as late (3 every 10 s in the menus). It keeps now to
+	// what the last 15 to 30 s asked for (FIFS_SOUND_HOLD=0: as before). Not what a load does: over 100 ms is not remembered, the kicks would sound late
+	if (now - since > 15000) {
+		need_past = now - since > 30000 ? 0 : need_now;
+		need_now = 0;
+		since = now;
+	}
+	if (need > need_now && need <= 100 * 48)
+		need_now = need;
+	const uint32_t kept = need_now > need_past ? need_now : need_past, least = hold && kept + 240 > RING_LEAST ? (kept + 240) & ~15u : RING_LEAST;
 	if (fixed)
 		lead = fixed;
 	else if (need > lead)
 		lead = (need + 240) & ~15u;
-	else if (lead > RING_LEAST && cursor != before && !(++calls & 15))	// (only with the cursor ahead: the end never goes back)
+	else if (lead > least && cursor != before && !(++calls & 15))	// (only with the cursor ahead: the end never goes back)
 		lead -= 16;
 	before = cursor;
 	if (lead < RING_LEAST && !fixed)

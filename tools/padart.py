@@ -6,7 +6,10 @@
 """padart.py -- The Vita in place of the Xbox pad: loading screens and button pictures, for the HD pack
 
 Usage: padart.py build           draws them into work/hd/cache (then hd.py pack)
-       padart.py sheet <out.png> how they come out, at the proportions of the screen
+       padart.py own             the same with our own drawings (vitadraw.py), into profile/vita/buttons.pak: it goes inside the game's package,
+                                 for those who play without the HD pack. Nothing of the game is in it: the port rebuilds the wall
+                                 behind the pad of the loading screens from the player's own disc (gpu_hd_wall)
+       padart.py sheet <out.png> [own] how they come out, at the proportions of the screen
 
 The pad is part of the loading screens' picture: it is taken out, the wall behind is filled in and the Vita of EA's own FIFA for it
 put in its place, with the ring on the button that screen talks about (screens 6 and 7 are a diagram of every control: their
@@ -24,6 +27,7 @@ import sys
 import tempfile
 import zlib
 
+import lz4.block
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -33,10 +37,13 @@ sys.path.insert(0, os.path.join(P, "tools"))
 import hd  # noqa: E402
 import padlines  # noqa: E402
 import textures  # noqa: E402
+import vitadraw  # noqa: E402
 
 SQUEEZE = (960 / 640) / (544 / 480)  # how much wider than tall the screen shows a texel
 ART = os.path.join(P, "work", "vitaart")  # vita.png and psexchar.pvf, from tools/vitaart.py
 RING = "#f7b24c"
+OWN = "own" in sys.argv[1:]
+KEEP = 0x00123456  # (in the scoreboard's patch: the game's own texel stays)
 # Loading screen -> what it is about
 SCREENS = {1: "square", 2: "select", 3: "l", 4: "circle", 5: "rstick", 6: None, 7: None, 8: "lstick", 9: "triangle"}
 # Where the console is in EA's picture, and its controls once that part is SCALE times bigger
@@ -67,11 +74,16 @@ BOARD = [("square", 436, 155, 13), ("circle", 461, 133, 10), ("l", 485, 89, 10),
 
 def vita(mark):
 	"""EA's picture of the console (its FIFA for the Vita), with the control the screen talks about picked out"""
-	png = base64.b64encode(open(os.path.join(ART, "vita.png"), "rb").read()).decode()
+	if OWN:
+		f = io.BytesIO()
+		vitadraw.console().save(f, "png")
+		png, (x, y), (w, h) = base64.b64encode(f.getvalue()).decode(), (0, 0), vitadraw.SIZE
+	else:
+		png, (x, y), (w, h) = base64.b64encode(open(os.path.join(ART, "vita.png"), "rb").read()).decode(), BOX[:2], (512, 256)
 	o = ['<defs><filter id="g" x="-30%" y="-40%" width="160%" height="180%"><feGaussianBlur stdDeviation="13"/></filter>'
 		'<filter id="w" x="-10%" y="-20%" width="120%" height="140%"><feGaussianBlur in="SourceAlpha" stdDeviation="9"/>'
 		'<feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1.8 0"/></filter>'
-		f'<image id="v" x="{-BOX[0] * SCALE}" y="{-BOX[1] * SCALE}" width="{512 * SCALE}" height="{256 * SCALE}" preserveAspectRatio="none" href="data:image/png;base64,{png}"/></defs>'
+		f'<image id="v" x="{-x * SCALE}" y="{-y * SCALE}" width="{w * SCALE}" height="{h * SCALE}" preserveAspectRatio="none" href="data:image/png;base64,{png}"/></defs>'
 		'<use href="#v" filter="url(#w)"/><use href="#v"/>']
 	if mark in ("l", "r"):
 		x, y = AT[mark]
@@ -88,6 +100,10 @@ def vita(mark):
 
 def glyph(what, w, h):
 	"""One of the buttons in the console's own font (psexchar.pvf), black on white as EA's games for it have them, to fit w x h"""
+	if OWN:
+		im = vitadraw.glyph(what)
+		k = min(w / im.width, h / im.height)
+		return im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
 	if what == "dpad":
 		im = Image.open(os.path.join(ART, "dpad_2.png")).convert("RGBA")
 		k = min(w / im.width, h / im.height)
@@ -171,6 +187,26 @@ def loading(a, n):
 	return Image.alpha_composite(big, render(art, 2048, 1024)).convert("RGBA")
 
 
+def wall(n):
+	"""For the small pack, what the port needs to do the same as loading() with the picture in its memory: where the pad was, the piece
+	of wall the grain comes from, and the console, at the game's own size"""
+	diagram = n in (6, 7)
+	cx, cy, width = padlines.CONSOLE if diagram else (198, 170, 206)
+	s = 4 * width / 1123
+	art = render(f'<g transform="translate({4 * cx} {4 * cy}) scale({s} {s * SQUEEZE}) translate(-561 -255)">{vita(SCREENS[n])}</g>', 4096, 2048)
+	a = np.array(art, np.float32)
+	a[..., :3] *= a[..., 3:] / 255
+	a = a.reshape(512, 4, 1024, 4, 4).mean((1, 3))
+	a[..., :3] *= 255 / np.maximum(a[..., 3:], 1e-3)
+	a = np.clip(a + .5, 0, 255).astype(np.uint8)
+	x0, y0, x1, y1 = (158, 124, 452, 340) if diagram else (88, 86, 281, 262)
+	gx, gy, gw, gh = (150, 40, 180, 80) if diagram else (92, 262, 150, 50)
+	out = a[..., 3].copy()
+	out[y0:y1, x0:x1 if diagram else 304] = 0
+	assert out.max() <= 8, n      # (nothing of the console is cut)
+	return struct.pack("<14h", x0, y0, x1, y1, gx, gy, gw, gh, not diagram, x0, y0, (x1 if diagram else 304) - x0, y1 - y0, 0) + a[y0:y1, x0:x1 if diagram else 304].tobytes()
+
+
 def button(a, what):
 	"""A button's picture, twice its size and where the game has it"""
 	h, w = a.shape[:2]
@@ -187,7 +223,7 @@ def console(a, kind):
 	"""The small pads of the menus, at twice their size: its photo, its dark shape or the glow round it"""
 	h, w = a.shape[:2]
 	cx, cy, wide = {"photo": (36.5, 28, 72), "shape": (149, 102, 226), "glow": (59.5, 43.5, 74), "yellow": (46, 36, 74), "big": (69, 58, 124)}[kind]
-	v = Image.open(os.path.join(ART, "vita.png")).convert("RGBA").crop((BOX[0], BOX[1], BOX[0] + BOX[2], BOX[1] + BOX[3]))
+	v = vitadraw.console() if OWN else Image.open(os.path.join(ART, "vita.png")).convert("RGBA").crop((BOX[0], BOX[1], BOX[0] + BOX[2], BOX[1] + BOX[3]))
 	v = v.resize((2 * wide, round(2 * wide * BOX[3] / BOX[2])), Image.LANCZOS)
 	at = (round(2 * cx - v.width / 2), round(2 * cy - v.height / 2))
 	full = Image.new("RGBA", (2 * w, 2 * h))
@@ -215,7 +251,7 @@ def pictures():
 		if m:
 			n, k = int(m[1]), int(m[2])
 			if k == 1 and t.w == 1024:
-				yield t, loading(hd.disc_rgba(t), n)
+				yield t, wall(n) if OWN and sys.argv[1] == "own" else loading(hd.disc_rgba(t), n)
 			elif t.h == 64 and t.w <= 128 and SCREENS[n] and "stick" not in SCREENS[n]:
 				yield t, button(hd.disc_rgba(t), SCREENS[n])      # (256x64 is the game's logo)
 			continue
@@ -231,15 +267,16 @@ def pictures():
 			yield t, console(hd.disc_rgba(t), kind)
 
 
-def save(im, name, tmp):
+def save(im, name, tmp, folder=None):
 	png, dds = os.path.join(tmp, "t.png"), os.path.join(tmp, "t.dds")
 	im.save(png)
 	subprocess.run([hd.DDS, png, dds], check=True, stdout=subprocess.DEVNULL)
 	d = open(dds, "rb").read()
 	fmt = 0x0C if d[84:88] == b"DXT1" else 0x0F
 	amin = 255 if fmt == 0x0C else max(0, int(np.array(im)[..., 3].min()) - 24)
-	with open(os.path.join(hd.CACHE, name), "wb") as f:
+	with open(os.path.join(folder or hd.CACHE, name), "wb") as f:
 		f.write(struct.pack("<2I2H4B", len(d) - 128, 0, im.width, im.height, fmt, 1, amin, 1) + zlib.compress(d[128:], 9))
+	return os.path.join(folder or hd.CACHE, name)
 
 
 def board(tmp):
@@ -278,6 +315,53 @@ def board(tmp):
 	return out.items()
 
 
+def patch():
+	"""The scoreboard's sheet is EA's, so only our buttons are kept, at the game's own size, and where they go: the port puts them on
+	the sheet it has in memory (gpu_hd_sheet). (its key, texels of the top half in the chip's order)"""
+	sheet = next(hd.disc_rgba(t, True) for t in textures.textures() if t.path.endswith("hudart.xsh/c_ab"))
+	order = hd.swizzle_map(512, 512)
+	mem = np.zeros((512 * 512, 4), np.uint8)
+	mem[order.ravel()] = sheet[:, :, [2, 1, 0, 3]].reshape(-1, 4)
+	im, gone = Image.new("RGBA", (512, 512)), np.zeros((512, 512), bool)
+	for what, cx, cy, half in BOARD:
+		gone[cy - half:cy + half, cx - half:cx + half] = True
+		g = glyph(what, 20, 20)
+		im.alpha_composite(g, (cx - g.width // 2, cy - g.height // 2))
+	a = np.array(im).astype(np.uint32)
+	a[a[..., 3] == 0] = (255, 255, 255, 0)
+	texel = np.where(gone | (a[..., 3] > 0), a[..., 3] << 24 | a[..., 0] << 16 | a[..., 1] << 8 | a[..., 2], KEEP)
+	out = np.zeros(512 * 512, np.uint32)
+	out[order.ravel()] = texel.ravel()
+	return hd.key_function()(mem.tobytes(), 512 * 256, 2166136261), out[:512 * 256].astype("<u4").tobytes()
+
+
+def own(path):
+	"""The small pack: the same format as hd.pak (hd.py: pack)"""
+	key, rows = hd.key_function(), {}
+	with tempfile.TemporaryDirectory() as tmp:
+		for t, im in pictures():
+			k = key(t.data, t.size0 // 4, 2166136261)
+			if t.pal:
+				k = key(t.pal, 256, k)
+			dims = t.nv << 24 | t.w << 12 | t.h
+			if isinstance(im, bytes):
+				rows[k, dims] = im, 0, 0, 0x07, 1, 0
+				continue
+			d = open(save(im, "t.pad", tmp, tmp), "rb").read()
+			_, _, w, h, fmt, levels, amin, _ = struct.unpack("<2I2H4B", d[:16])
+			rows[k, dims] = zlib.decompress(d[16:]), w, h, fmt, levels, amin
+	k, texels = patch()
+	rows[k, 0x86 << 24 | 512 << 12 | 512] = texels, 512, 256, 0x06, 1, 0
+	off, index, data = 16 + 28 * len(rows), b"", b""
+	for (k, dims), (raw, w, h, fmt, levels, amin) in sorted(rows.items()):
+		z = lz4.block.compress(raw, mode="high_compression", compression=12, store_size=False)
+		index += struct.pack("<5I2H4B", k, dims, off + len(data), len(z), len(raw), w, h, fmt, levels, amin, 3)
+		data += z
+	with open(path, "wb") as f:
+		f.write(b"FSHD" + struct.pack("<3I", 1, len(rows), 0) + index + data)
+	print(f"{len(rows)} pictures, {os.path.getsize(path) >> 10} KB: {path}")
+
+
 def main():
 	if sys.argv[1:2] == ["sheet"]:
 		shots = [(t, im) for t, im in pictures() if "fe.viv" in t.path and not (t.w == 1024 and im.width < 2048)]
@@ -291,6 +375,8 @@ def main():
 			out.alpha_composite(im, (k % 14 * 136, (len(big) + 1) // 2 * 544 + k // 14 * 150))
 		out.convert("RGB").save(sys.argv[2])
 		return
+	if sys.argv[1:2] == ["own"]:
+		return own(os.path.join(P, "profile", "vita", "buttons.pak"))
 	if sys.argv[1:2] != ["build"]:
 		sys.exit(__doc__)
 	key, done = hd.key_function(), 0
