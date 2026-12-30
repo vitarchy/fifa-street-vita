@@ -3,7 +3,7 @@
  * The menus keep one direction at a time for each controller, and the d-pad and the left stick share it: until that one is let
  * go, any other is ignored. So with the left stick resting off its centre (40 % is enough) the d-pad did nothing at all, while the
  * buttons worked; and a direction pressed a moment before letting go of the last one was lost. Now the last one pressed on the
- * d-pad wins. FIFS_DPAD=0: as the game has it
+ * d-pad wins, also over the same direction held by the stick or never let go (1.1 missed that). FIFS_DPAD=0: as the game has it
  */
 
 #include <stdint.h>
@@ -27,9 +27,11 @@ static int held(uint32_t pad, int dir) {
 }
 
 // ecx = menus, (port, row, 2: pressed or repeated, 1: let go). The game takes one direction in each look at the pad, the first in its table
+extern uint32_t pad_looks;	// readings of the pad so far: a press counts once in each
 extern void sub_00089230_game(void);
 void sub_00089230(void) {
 	static int on = -1;
+	static uint32_t taken[4];
 	const uint32_t menus = g_ecx, port = MEM8(g_esp + 4);
 	int row = (int8_t)MEM8(g_esp + 8), dir = direction(row);
 	if (on < 0) {
@@ -47,7 +49,7 @@ void sub_00089230(void) {
 				pressed = 1;
 			}
 		const int now = (int32_t)NOW(menus, port), before = direction(now);
-		if (before >= 0 && before != dir && (pressed || !held(pad, before))) {
+		if (before >= 0 && (pressed ? before != dir || pad_looks != taken[port] : before != dir && !held(pad, before))) {
 			// The menus hear that the last one has been let go, as they would from the game
 			g_esp -= 16;
 			MEM32(g_esp + 12) = 1;
@@ -58,6 +60,8 @@ void sub_00089230(void) {
 			sub_00089230_game();
 			g_ecx = menus;
 		}
+		if (pressed)
+			taken[port] = pad_looks;
 	}
 	sub_00089230_game();
 }

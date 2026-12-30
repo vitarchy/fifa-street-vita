@@ -70,7 +70,7 @@ game has no Spanish one.
 
 ## Installation
 
-1. **Install the port.** Download `fifa-street-vita-1.1.vpk` from the
+1. **Install the port.** Download `fifa-street-vita-1.1.1.vpk` from the
    [Releases](../../releases) page, copy it to the Vita (in VitaShell, **SELECT**
    starts USB or FTP transfer) and open it in VitaShell to install it.
 2. **Copy the game's files** to **`ux0:data/fifastreet/`** (create the folder if it is

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "recomp_types.h"
+#include "taps.h"
 
 #define ARG(n) MEM32(g_esp + 4 + 4 * (n))
 #define RET(args, value) do { g_eax = (uint32_t)(value); g_esp += 4 + 4 * (args); } while (0)
@@ -96,10 +97,34 @@ static void read_pad(Gamepad *p) {
 	}
 	memset(p, 0, sizeof(*p));
 	// (a look that fails leaves the last one: all zeros would be both sticks pushed to a corner)
-	SceCtrlData look;
-	int got = sceCtrlPeekBufferPositive(0, &look, 1);
-	if (got > 0)
-		c = look;
+	SceCtrlData looks[16];
+	static uint64_t seen;
+	int got = sceCtrlPeekBufferPositive(0, looks, 16);
+	uint32_t any = 0, all = ~0u;
+	uint64_t newest = seen;
+	for (int i = 0; i < got; i++) {
+		if (looks[i].timeStamp > seen) {
+			any |= looks[i].buttons;
+			all &= looks[i].buttons;
+		}
+		if (!i || looks[i].timeStamp >= newest) {
+			newest = looks[i].timeStamp;
+			c = looks[i];
+		}
+	}
+	seen = newest;
+	{	// FIFS_TAPS=0: only the newest look, as in 1.1
+		static Taps menus;
+		static int on = -1;
+		if (on < 0) {
+			const char *e = getenv("FIFS_TAPS");
+			on = !(e && e[0] == '0');
+		}
+		if (on && MEM32(0x2C4210) == 2)		// (in the menus, not in a match)
+			c.buttons = taps(&menus, c.buttons, any | c.buttons, all & c.buttons);
+		else
+			menus = (Taps){ c.buttons, 0 };
+	}
 	{	// FIFS_PADLOG=1: every change of the buttons as the console gives them
 		static int on = -1;
 		static uint32_t last;
@@ -168,6 +193,9 @@ void sub_002702D4(void) {
 	RET(2, 0);
 }
 
+// Readings of the pad so far (dpad.c)
+uint32_t pad_looks;
+
 // XInputGetState(handle, out)
 void sub_002704AC(void) {
 	static Gamepad last;
@@ -186,6 +214,7 @@ void sub_002704AC(void) {
 		RET(2, NOT_CONNECTED);
 		return;
 	}
+	pad_looks++;
 	read_pad(&now);
 	if (memcmp(&now, &last, sizeof(now))) {
 		last = now;
